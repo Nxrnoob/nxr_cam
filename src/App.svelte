@@ -1,5 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
+  import { FilterRenderer, type FilterType } from './lib/filterRenderer'
+  import FilterSelector from './lib/FilterSelector.svelte'
+  import GalleryView from './lib/GalleryView.svelte'
+  import { addGalleryItem, getLatestItem, getGalleryCount, onGalleryChange, type GalleryItem } from './lib/gallery.svelte'
 
   type Mode = 'photo' | 'video'
   type Facing = 'user' | 'environment'
@@ -23,6 +27,7 @@
   let soundEnabled = $state(false)
   let preferFullscreen = $state(true)
   let maxVideoSeconds = $state(20)
+  let activeFilter: FilterType = $state('original')
 
   let bootState: BootState = $state('loading')
   let message = $state('Starting camera...')
@@ -33,17 +38,22 @@
 
   let settingsOpen = $state(false)
   let reviewOpen = $state(false)
+  let galleryOpen = $state(false)
   let shutterRingActive = $state(false)
 
   let isRecording = $state(false)
   let recordingSeconds = $state(0)
 
   let lastCapture: Capture | null = $state(null)
+  let galleryCount = $state(0)
 
-  let videoEl: HTMLVideoElement | null = null
+  let videoEl: HTMLVideoElement | null = $state(null)
+  let canvasEl: HTMLCanvasElement | null = $state(null)
   let stream: MediaStream | null = $state(null)
-  let recorder: MediaRecorder | null = null
-  let recordedChunks: Blob[] = []
+  let recorder: MediaRecorder | null = $state(null)
+  let recordedChunks: Blob[] = $state([])
+  let filterRenderer: FilterRenderer | null = $state(null)
+  let canvasStream: MediaStream | null = $state(null)
 
   let videoInputs: MediaDeviceInfo[] = $state([])
   let currentDeviceId = ''
@@ -62,6 +72,8 @@
   let zoomValue = $state(1)
   let pinchStartDistance = $state(0)
   let pinchStartZoom = $state(1)
+
+  let webglSupported = $state(true)
 
   function setNote(text: string, timeout = 2400) {
     note = text
@@ -85,6 +97,9 @@
       if (typeof parsed.preferFullscreen === 'boolean') preferFullscreen = parsed.preferFullscreen
       if (VIDEO_LIMITS.includes(parsed.maxVideoSeconds)) maxVideoSeconds = parsed.maxVideoSeconds
       if (typeof parsed.currentDeviceId === 'string') currentDeviceId = parsed.currentDeviceId
+      if (typeof parsed.activeFilter === 'string' && ['original', 'vhs', 'sepia', 'hicontrast', 'noise'].includes(parsed.activeFilter)) {
+        activeFilter = parsed.activeFilter as FilterType
+      }
     } catch {
       setNote('Could not restore settings')
     }
@@ -103,6 +118,7 @@
           preferFullscreen,
           maxVideoSeconds,
           currentDeviceId,
+          activeFilter,
         })
       )
     } catch {
@@ -272,6 +288,12 @@
       await detectZoomSupport()
       await requestWakeLock()
 
+      await tick()
+      await tick()
+      if (canvasEl && videoEl && !filterRenderer) {
+        initFilterRenderer()
+      }
+
       if (preferFullscreen) {
         setNote('Tap viewfinder for fullscreen')
       }
@@ -290,6 +312,18 @@
 
       bootState = 'error'
       message = 'Could not start camera. Close other camera apps and retry.'
+    }
+  }
+
+  function initFilterRenderer() {
+    if (!canvasEl || !videoEl) return
+
+    filterRenderer = new FilterRenderer(canvasEl)
+    webglSupported = filterRenderer.isSupported()
+
+    if (webglSupported) {
+      filterRenderer.setFilter(activeFilter)
+      filterRenderer.startRenderLoop(videoEl)
     }
   }
 
@@ -337,28 +371,34 @@
   }
 
   async function capturePhoto() {
-    if (bootState !== 'ready' || !videoEl) return
+    if (bootState !== 'ready') return
 
     if (preferFullscreen) {
       await enterFullscreen()
     }
 
-    const width = videoEl.videoWidth
-    const height = videoEl.videoHeight
-    if (!width || !height) return
+    let blob: Blob | null = null
 
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
+    if (webglSupported && filterRenderer && canvasEl) {
+      blob = await filterRenderer.captureFrame('image/jpeg', 0.92)
+    } else if (videoEl) {
+      const width = videoEl.videoWidth
+      const height = videoEl.videoHeight
+      if (!width || !height) return
 
-    const context = canvas.getContext('2d')
-    if (!context) return
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
 
-    context.drawImage(videoEl, 0, 0, width, height)
+      const context = canvas.getContext('2d')
+      if (!context) return
 
-    const blob: Blob | null = await new Promise((resolve) => {
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
-    })
+      context.drawImage(videoEl, 0, 0, width, height)
+
+      blob = await new Promise((resolve) => {
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+      })
+    }
 
     if (!blob) return
 
@@ -374,6 +414,8 @@
 
     disposeCapture()
     lastCapture = capture
+    addGalleryItem(capture.type, capture.blob, capture.filename, capture.mime)
+    galleryCount = getGalleryCount()
     reviewOpen = true
   }
 
@@ -435,7 +477,17 @@
 
     recordedChunks = []
 
-    recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+    let captureStream = stream
+    if (webglSupported && canvasEl) {
+      const audioTracks = stream.getAudioTracks()
+      canvasStream = canvasEl.captureStream(30)
+      for (const track of audioTracks) {
+        canvasStream.addTrack(track)
+      }
+      captureStream = canvasStream
+    }
+
+    recorder = new MediaRecorder(captureStream, mimeType ? { mimeType } : undefined)
     recorder.ondataavailable = (event) => {
       if (event.data.size > 0) recordedChunks.push(event.data)
     }
@@ -466,6 +518,8 @@
 
       disposeCapture()
       lastCapture = capture
+      addGalleryItem(capture.type, capture.blob, capture.filename, capture.mime)
+      galleryCount = getGalleryCount()
       reviewOpen = true
     }
 
@@ -493,9 +547,8 @@
     }
     
     console.log('[CAM] Calling recorder.stop()')
+    // Don't clear timers or isRecording here - let onstop handler do it
     recorder.stop()
-    clearRecordingTimers()
-    isRecording = false
   }
 
   async function toggleRecording() {
@@ -658,6 +711,13 @@
     await applyZoom(zoomValue - zoomStep)
   }
 
+  function handleFilterChange(filter: FilterType) {
+    activeFilter = filter
+    if (filterRenderer) {
+      filterRenderer.setFilter(filter)
+    }
+  }
+
   onMount(async () => {
     privacyVisible = true
     privacyTimeout = window.setTimeout(() => {
@@ -678,6 +738,11 @@
     stopStream()
     disposeCapture()
     void releaseWakeLock()
+
+    if (filterRenderer) {
+      filterRenderer.destroy()
+      filterRenderer = null
+    }
   })
 
   $effect(() => {
@@ -717,6 +782,7 @@
       aria-label="Tap for fullscreen"
     >
       <video bind:this={videoEl} autoplay playsinline muted class:mirror={mirrorPreview}></video>
+      <canvas bind:this={canvasEl} class="filter-canvas" class:mirror={mirrorPreview}></canvas>
       <div class="shutter-ring" class:active={shutterRingActive}></div>
     </div>
   {:else}
@@ -763,6 +829,12 @@
       </div>
     {/if}
 
+    <FilterSelector
+      filters={filterRenderer?.getAvailableFilters() ?? ['original', 'vhs', 'sepia', 'hicontrast', 'noise']}
+      activeFilter={activeFilter}
+      onFilterChange={handleFilterChange}
+    />
+
     <div class="bottom-bar">
       <div class="mode-selector">
         <button
@@ -787,9 +859,9 @@
         <button
           class="thumb-preview"
           type="button"
-          onclick={() => (reviewOpen = Boolean(lastCapture))}
+          onclick={() => { if (lastCapture) { galleryOpen = true } }}
           disabled={!lastCapture}
-          aria-label="View last capture"
+          aria-label="Open gallery"
         >
           {#if lastCapture?.type === 'photo'}
             <img src={lastCapture.url} alt="Last capture" loading="lazy" />
@@ -797,6 +869,9 @@
             <video src={lastCapture.url} muted playsinline></video>
           {:else}
             <span class="thumb-placeholder">IMG</span>
+          {/if}
+          {#if galleryCount > 1}
+            <span class="thumb-badge">{galleryCount}</span>
           {/if}
         </button>
 
@@ -932,4 +1007,6 @@
   <div class="privacy-note" class:visible={privacyVisible}>
     Local only · Space capture · V video
   </div>
+
+  <GalleryView bind:open={galleryOpen} onClose={() => { galleryOpen = false }} onSelect={(_item: GalleryItem) => {}} />
 </main>
