@@ -1,21 +1,50 @@
+function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+}
+
+/**
+ * Picks a hardware-accelerated codec first.
+ * VP9 is intentionally deprioritized on mobile because most Android phones fall back
+ * to software CPU VP9 encoding, turning recordings into a choppy slideshow.
+ */
 export function pickVideoMime(hasAudio: boolean): string {
+  const mobile = isMobileDevice()
   const options = hasAudio
-    ? [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-        'video/mp4;codecs=h264,aac',
-        'video/mp4',
-        'video/webm',
-      ]
-    : [
-        'video/webm;codecs=vp9',
-        'video/webm;codecs=vp8',
-        'video/mp4;codecs=avc1.42E01E',
-        'video/mp4;codecs=h264',
-        'video/mp4',
-        'video/webm',
-      ]
+    ? mobile
+      ? [
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4;codecs=h264,aac',
+          'video/webm;codecs=h264,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/mp4',
+          'video/webm;codecs=vp9,opus',
+          'video/webm',
+        ]
+      : [
+          'video/webm;codecs=vp9,opus',
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/webm;codecs=vp8,opus',
+          'video/mp4',
+          'video/webm',
+        ]
+    : mobile
+      ? [
+          'video/mp4;codecs=avc1.42E01E',
+          'video/mp4;codecs=h264',
+          'video/webm;codecs=h264',
+          'video/webm;codecs=vp8',
+          'video/mp4',
+          'video/webm;codecs=vp9',
+          'video/webm',
+        ]
+      : [
+          'video/webm;codecs=vp9',
+          'video/mp4;codecs=avc1.42E01E',
+          'video/webm;codecs=vp8',
+          'video/mp4',
+          'video/webm',
+        ]
 
   for (const candidate of options) {
     if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(candidate)) {
@@ -27,11 +56,17 @@ export function pickVideoMime(hasAudio: boolean): string {
 
 function estimateVideoBitrate(width: number, height: number, fps: number): number {
   const pixels = Math.max(width * height, 640 * 480)
+  if (isMobileDevice()) {
+    // Keep mobile hardware encoders well below thermal/queue throttle ceilings
+    if (pixels >= 1920 * 1080) return 2_800_000
+    if (pixels >= 1280 * 720) return 1_800_000
+    return 1_200_000
+  }
   const scale = fps >= 50 ? 1.35 : 1.0
-  if (pixels >= 3840 * 2160) return Math.round(18_000_000 * scale)
-  if (pixels >= 1920 * 1080) return Math.round(10_000_000 * scale)
-  if (pixels >= 1280 * 720) return Math.round(6_000_000 * scale)
-  return Math.round(3_500_000 * scale)
+  if (pixels >= 3840 * 2160) return Math.round(14_000_000 * scale)
+  if (pixels >= 1920 * 1080) return Math.round(8_000_000 * scale)
+  if (pixels >= 1280 * 720) return Math.round(5_000_000 * scale)
+  return Math.round(3_000_000 * scale)
 }
 
 export interface VideoRecorderResult {
@@ -102,7 +137,8 @@ export class VideoRecorderController {
     this.finalized = false
     this.onStopCallback = options.onStop
 
-    const safeFps = Math.max(24, Math.min(60, Math.round(options.fps || 30)))
+    const maxFps = isMobileDevice() ? 30 : 60
+    const safeFps = Math.max(24, Math.min(maxFps, Math.round(options.fps || 30)))
     const captured = options.canvas.captureStream(safeFps)
     this.canvasStream = captured
 
@@ -117,7 +153,6 @@ export class VideoRecorderController {
         videoBitsPerSecond: estimateVideoBitrate(options.width, options.height, safeFps),
       })
     } catch {
-      // Fallback with zero explicit options if browser rejects bitrate/codec combo
       try {
         recorder = new MediaRecorder(combined)
         this.mimeType = recorder.mimeType || mime
@@ -143,7 +178,8 @@ export class VideoRecorderController {
     this.recorder = recorder
     this.active = true
     try {
-      recorder.start(250)
+      // 1s chunks reduce GC & encoder queue overhead significantly vs 250ms on phones
+      recorder.start(1000)
     } catch {
       this.finalize()
       return false
@@ -160,7 +196,6 @@ export class VideoRecorderController {
       return
     }
 
-    // Watchdog guarantees mobile browsers can never get stuck in REC state
     window.clearTimeout(this.stopWatchdog)
     this.stopWatchdog = window.setTimeout(() => {
       this.finalize()

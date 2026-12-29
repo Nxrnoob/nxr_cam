@@ -50,18 +50,24 @@
     ['cine', 'Cine'],
   ]
 
+  const isMobile = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+
   let mode: Mode = $state('photo')
   let facing: Facing = $state('user')
   let audioEnabled = $state(false)
   let soundEnabled = $state(false)
   let maxVideoSeconds = $state(30)
-  let selectedPresetIndex = $state(2)
+  let selectedPresetIndex = $state(isMobile ? 4 : 2) // 720p@30 on mobile for smooth recording, 1080p@30 on PC
   let currentDeviceId = $state('')
   let flashMode: FlashMode = $state('off')
   let flashScreenActive = $state(false)
 
   let grade: GradeParams = $state({ ...DEFAULT_GRADE })
-  let quality = $state({ ...DEFAULT_QUALITY })
+  let quality = $state({
+    ...DEFAULT_QUALITY,
+    denoise: isMobile ? 0 : DEFAULT_QUALITY.denoise,
+    sharpness: isMobile ? 0 : DEFAULT_QUALITY.sharpness,
+  })
   let fitFrame = $state(false)
   let gridMode: GridMode = $state('off')
   let stampMode: StampMode = $state('date')
@@ -351,6 +357,14 @@
     void streamStats.height
     void pipeline
     syncStamp()
+  })
+
+  // Keep WebGL pipeline aware of recording state so mobile switches to single-pass turbo mode
+  $effect(() => {
+    const rec = isRecording
+    const p = pipeline
+    if (!p) return
+    p.setRecordingMode(rec, isMobile)
   })
 
   function stopThumbJob() {
@@ -698,6 +712,7 @@
       onStop: (result) => {
         clearRecordingTimers()
         isRecording = false
+        pipeline?.setRecordingMode(false, isMobile)
         if (!result) return
         triggerCaptureFeedback()
         reviewItem = addGalleryItem(
@@ -721,6 +736,7 @@
     }
 
     isRecording = true
+    pipeline?.setRecordingMode(true, isMobile)
     reviewOpen = false
     recordingSeconds = 0
     recordingInterval = window.setInterval(() => (recordingSeconds += 1), 1000)

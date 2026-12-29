@@ -424,6 +424,8 @@ export class WebGLPipeline {
   private stampTex: WebGLTexture | null = null
   private stampEnabled = false
   private digitalZoom = 1
+  private recordingTurbo = false
+  private rawTexAllocated = false
   private activeLutSize = 2
   private hasActiveLut = false
 
@@ -568,6 +570,7 @@ export class WebGLPipeline {
     this.stampEnabled = false
 
     this.hasHistory = false
+    this.rawTexAllocated = false
     this.currentWidth = 0
     this.currentHeight = 0
   }
@@ -667,13 +670,21 @@ export class WebGLPipeline {
   }
 
   private ensureSize(width: number, height: number) {
-    if (!this.gl || width <= 0 || height <= 0) return
+    const gl = this.gl
+    if (!gl || width <= 0 || height <= 0) return
     if (width === this.currentWidth && height === this.currentHeight) return
 
     this.currentWidth = width
     this.currentHeight = height
     this.canvas.width = width
     this.canvas.height = height
+
+    // Allocate raw video texture ONCE per resolution so frames use fast texSubImage2D
+    if (this.rawTex) {
+      gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+      this.rawTexAllocated = true
+    }
 
     this.deleteFbo(this.historyFbos[0])
     this.deleteFbo(this.historyFbos[1])
@@ -714,6 +725,10 @@ export class WebGLPipeline {
     }
   }
 
+  setRecordingMode(recording: boolean, mobileTurbo: boolean) {
+    this.recordingTurbo = recording && mobileTurbo
+  }
+
   setDigitalZoom(zoom: number) {
     this.digitalZoom = Math.max(1, Math.min(4, zoom))
     if (this.activeVideo) {
@@ -742,7 +757,7 @@ export class WebGLPipeline {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-    if (this.activeVideo) {
+    if (this.activeVideo && !this.recordingTurbo) {
       this.renderFrame(this.activeVideo, false)
     }
   }
@@ -794,7 +809,12 @@ export class WebGLPipeline {
     this.ensureSize(video.videoWidth, video.videoHeight)
     gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
+    if (this.rawTexAllocated) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video)
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
+      this.rawTexAllocated = true
+    }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
     return true
   }
@@ -808,21 +828,25 @@ export class WebGLPipeline {
     gl.bindVertexArray(this.quadVao)
     gl.viewport(0, 0, w, h)
 
-    // Pass 2: CAS sharpening
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.casFbo.fbo)
-    gl.useProgram(this.casProg.program)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, sourceTex)
-    gl.uniform1i(this.casProg.uniforms.get('u_image')!, 0)
-    gl.uniform2f(this.casProg.uniforms.get('u_texel')!, 1 / w, 1 / h)
-    gl.uniform1f(this.casProg.uniforms.get('u_sharpness')!, this.quality.sharpness)
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    // Pass 2: CAS sharpening (skip FBO render completely when sharpness is 0 or mobile recording!)
+    let gradeInputTex: WebGLTexture = sourceTex
+    if (!this.recordingTurbo && this.quality.sharpness > 0.001) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.casFbo.fbo)
+      gl.useProgram(this.casProg.program)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, sourceTex)
+      gl.uniform1i(this.casProg.uniforms.get('u_image')!, 0)
+      gl.uniform2f(this.casProg.uniforms.get('u_texel')!, 1 / w, 1 / h)
+      gl.uniform1f(this.casProg.uniforms.get('u_sharpness')!, this.quality.sharpness)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      gradeInputTex = this.casFbo.tex
+    }
 
     // Pass 3: Grade + 3D LUT -> Screen canvas
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.useProgram(this.gradeProg.program)
     gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.casFbo.tex)
+    gl.bindTexture(gl.TEXTURE_2D, gradeInputTex)
     gl.uniform1i(this.gradeProg.uniforms.get('u_image')!, 0)
 
     gl.activeTexture(gl.TEXTURE1)
@@ -884,7 +908,7 @@ export class WebGLPipeline {
     const prevFbo = this.historyFbos[this.historyIdx]
     const nextFbo = this.historyFbos[1 - this.historyIdx]
 
-    if (shouldUpload && this.quality.denoise > 0.001 && prevFbo && nextFbo && this.quadVao) {
+    if (shouldUpload && !this.recordingTurbo && this.quality.denoise > 0.001 && prevFbo && nextFbo && this.quadVao) {
       gl.bindVertexArray(this.quadVao)
       gl.viewport(0, 0, w, h)
       gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo.fbo)
@@ -907,7 +931,7 @@ export class WebGLPipeline {
       this.historyIdx = 1 - this.historyIdx
       this.hasHistory = true
       denoisedTex = nextFbo.tex
-    } else if (this.quality.denoise > 0.001 && this.hasHistory && prevFbo) {
+    } else if (!this.recordingTurbo && this.quality.denoise > 0.001 && this.hasHistory && prevFbo) {
       denoisedTex = prevFbo.tex
     }
 
