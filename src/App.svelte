@@ -12,6 +12,7 @@
     parseCubeLut,
   } from './lib/lutCatalog'
   import { scheduleThumbnailBatch } from './lib/lutThumbnails'
+  import { StampRenderer } from './lib/stampRenderer'
   import {
     DEFAULT_GRADE,
     DEFAULT_QUALITY,
@@ -23,6 +24,7 @@
     type LutEntry,
     type Mode,
     type ResolutionPreset,
+    type StampMode,
     type StreamStats,
     type UvcCapabilities,
   } from './lib/types'
@@ -52,6 +54,7 @@
   let quality = $state({ ...DEFAULT_QUALITY })
   let fitFrame = $state(false)
   let gridMode: GridMode = $state('off')
+  let stampMode: StampMode = $state('date')
   let splitCompare = $state(false)
   let splitPos = $state(0.5)
   let draggingSplit = $state(false)
@@ -99,6 +102,8 @@
 
   const camera = new CameraManager()
   const recorder = new VideoRecorderController()
+  const stamper = new StampRenderer()
+  let stampTimer: number | undefined
   // $state.raw so Svelte 5 effects always re-run when WebGL pipeline mounts/unmounts
   let pipeline: WebGLPipeline | null = $state.raw(null)
   let videoEl: HTMLVideoElement | null = $state(null)
@@ -175,6 +180,9 @@
       if (typeof p.audioEnabled === 'boolean') audioEnabled = p.audioEnabled
       if (typeof p.soundEnabled === 'boolean') soundEnabled = p.soundEnabled
       if (typeof p.fitFrame === 'boolean') fitFrame = p.fitFrame
+      if (p.stampMode === 'off' || p.stampMode === 'date' || p.stampMode === 'timecode' || p.stampMode === 'camcorder') {
+        stampMode = p.stampMode
+      }
       if (p.flashMode === 'off' || p.flashMode === 'white' || p.flashMode === 'warm') flashMode = p.flashMode
       if (VIDEO_LIMITS.includes(p.maxVideoSeconds)) maxVideoSeconds = p.maxVideoSeconds
       if (typeof p.selectedPresetIndex === 'number' && RESOLUTION_PRESETS[p.selectedPresetIndex]) {
@@ -205,6 +213,7 @@
           audioEnabled,
           soundEnabled,
           fitFrame,
+          stampMode,
           flashMode,
           maxVideoSeconds,
           selectedPresetIndex,
@@ -237,6 +246,32 @@
     const p = pipeline
     if (!p) return
     p.setLut(lut)
+  })
+
+  function syncStamp() {
+    const p = pipeline
+    if (!p) return
+    const changed = stamper.render({
+      mode: stampMode,
+      width: streamStats.width || 1280,
+      height: streamStats.height || 720,
+      isRecording,
+      recordingSeconds,
+      stockName: activeLutEntry?.name,
+    })
+    if (changed) {
+      p.uploadStamp(stamper.getCanvas(), stampMode !== 'off')
+    }
+  }
+
+  $effect(() => {
+    void stampMode
+    void isRecording
+    void recordingSeconds
+    void streamStats.width
+    void streamStats.height
+    void pipeline
+    syncStamp()
   })
 
   function stopThumbJob() {
@@ -319,6 +354,7 @@
       pipeline.setSplitCompare(splitCompare, splitPos)
       pipeline.setLut(activeLutEntry)
       pipeline.startRenderLoop(videoEl)
+      syncStamp()
     }
   }
 
@@ -816,10 +852,12 @@
     await startCamera(true)
     await lutTask
     fullscreenActive = Boolean(document.fullscreenElement)
+    stampTimer = window.setInterval(syncStamp, 1000)
   })
 
   onDestroy(() => {
     stopThumbJob()
+    window.clearInterval(stampTimer)
     clearRecordingTimers()
     window.clearTimeout(noteTimeout)
     window.clearTimeout(barrelTimeout)
@@ -887,10 +925,13 @@
     <header class="top-zone">
       <div class="hud-readout">
         <strong>{String(galleryCount).padStart(2, '0')}</strong>
-        <span class="hud-stock">{activeLutEntry ? activeLutEntry.name : 'Raw'}</span>
         {#if isRecording}
-          <span class="rec-indicator">REC {formatTimer(recordingSeconds)}</span>
-        {:else if streamStats.height}
+          <span class="jp-rec">録画 {formatTimer(recordingSeconds)}</span>
+        {:else}
+          <span class="jp-chip">静止</span>
+        {/if}
+        <span class="hud-stock">{activeLutEntry ? activeLutEntry.name : 'Raw'}</span>
+        {#if !isRecording && streamStats.height}
           <span class="hud-fps">{streamStats.height}p {liveFps || streamStats.fps || ''}fps</span>
         {/if}
         {#if videoInputs.length > 1}
@@ -1240,6 +1281,18 @@
           <div class="ctrl-row">
             <span>VHS FX</span>
             <button class="flat-toggle" class:active={grade.vhsEffect} type="button" onclick={() => (grade.vhsEffect = !grade.vhsEffect)} aria-label="VHS FX"></button>
+          </div>
+
+          <div class="section-rule">Watermark</div>
+          <div class="ctrl-row">
+            <span>Burn-in</span>
+            <div class="seg-flat">
+              {#each [['off', 'Off'], ['date', 'Date'], ['timecode', 'TC'], ['camcorder', 'DV']] as [val, lbl]}
+                <button class:active={stampMode === val} type="button" onclick={() => (stampMode = val as StampMode)}>
+                  {lbl}
+                </button>
+              {/each}
+            </div>
           </div>
         {:else}
           <div class="ctrl-row">

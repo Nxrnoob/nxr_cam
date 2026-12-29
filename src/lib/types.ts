@@ -3,6 +3,7 @@ export type Facing = 'user' | 'environment'
 export type CaptureFormat = 'image/jpeg' | 'image/png' | 'image/webp'
 export type AspectGuide = 'native' | '16:9' | '4:3' | '1:1'
 export type GridMode = 'off' | 'thirds' | 'crosshair'
+export type StampMode = 'off' | 'date' | 'timecode' | 'camcorder'
 
 export interface LutEntry {
   id: string

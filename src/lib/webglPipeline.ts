@@ -165,8 +165,10 @@ out vec4 fragColor;
 uniform sampler2D u_image;     // denoised + sharpened image
 uniform sampler2D u_raw;       // raw camera frame (for split-compare A/B)
 uniform sampler3D u_lut;       // native 3D LUT texture
+uniform sampler2D u_stamp;     // optional burn-in date/timecode/camcorder overlay
 
 uniform int u_useLut;
+uniform int u_stampEnabled;
 uniform float u_lutSize;
 uniform float u_lutIntensity;
 
@@ -368,6 +370,12 @@ void main() {
     srgb = clamp(srgb + noise * u_grain * 0.22 * w, 0.0, 1.0);
   }
 
+  // Burn-in stamp / watermark drawn in un-mirrored screen space so it never flips
+  if (u_stampEnabled == 1) {
+    vec4 st = texture(u_stamp, v_uv);
+    srgb = mix(srgb, st.rgb, st.a);
+  }
+
   fragColor = vec4(srgb, 1.0);
 }
 `
@@ -410,6 +418,8 @@ export class WebGLPipeline {
 
   private rawTex: WebGLTexture | null = null
   private lutTex: WebGLTexture | null = null
+  private stampTex: WebGLTexture | null = null
+  private stampEnabled = false
   private activeLutSize = 2
   private hasActiveLut = false
 
@@ -517,7 +527,8 @@ export class WebGLPipeline {
     ])
     this.linToSrgbProg = this.createProgram(LINEAR_TO_SRGB_FRAG_SRC, ['u_image'])
     this.gradeProg = this.createProgram(GRADE_FRAG_SRC, [
-      'u_image', 'u_raw', 'u_lut', 'u_useLut', 'u_lutSize', 'u_lutIntensity',
+      'u_image', 'u_raw', 'u_lut', 'u_stamp', 'u_useLut', 'u_stampEnabled',
+      'u_lutSize', 'u_lutIntensity',
       'u_resolution', 'u_time', 'u_mirror', 'u_splitEnabled', 'u_splitPos',
       'u_exposure', 'u_contrast', 'u_shadows', 'u_highlights', 'u_saturation',
       'u_temperature', 'u_tint', 'u_grain', 'u_grainSize', 'u_halation',
@@ -541,6 +552,16 @@ export class WebGLPipeline {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE)
     this.uploadIdentityLut()
+
+    // 1x1 transparent stamp texture placeholder
+    this.stampTex = gl.createTexture()
+    gl.bindTexture(gl.TEXTURE_2D, this.stampTex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]))
+    this.stampEnabled = false
 
     this.hasHistory = false
     this.currentWidth = 0
@@ -697,6 +718,24 @@ export class WebGLPipeline {
     }
   }
 
+  /** Uploads a transparent overlay canvas (date / timecode / camcorder) to burn into frames */
+  uploadStamp(canvas: HTMLCanvasElement | null, enabled: boolean) {
+    this.stampEnabled = enabled && Boolean(canvas)
+    const gl = this.gl
+    if (!gl || !this.stampTex || !canvas || !enabled) {
+      if (this.activeVideo) this.renderFrame(this.activeVideo, false)
+      return
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.stampTex)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false)
+    }
+  }
+
   setLut(entry: LutEntry | null) {
     this.pendingLutEntry = entry
     if (!this.gl || !this.lutTex) return
@@ -783,8 +822,13 @@ export class WebGLPipeline {
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex)
     gl.uniform1i(this.gradeProg.uniforms.get('u_lut')!, 2)
 
+    gl.activeTexture(gl.TEXTURE3)
+    gl.bindTexture(gl.TEXTURE_2D, this.stampTex)
+    gl.uniform1i(this.gradeProg.uniforms.get('u_stamp')!, 3)
+
     const g = this.grade
     gl.uniform1i(this.gradeProg.uniforms.get('u_useLut')!, this.hasActiveLut ? 1 : 0)
+    gl.uniform1i(this.gradeProg.uniforms.get('u_stampEnabled')!, this.stampEnabled ? 1 : 0)
     gl.uniform1f(this.gradeProg.uniforms.get('u_lutSize')!, this.activeLutSize)
     gl.uniform1f(this.gradeProg.uniforms.get('u_lutIntensity')!, g.lutIntensity)
     gl.uniform2f(this.gradeProg.uniforms.get('u_resolution')!, w, h)
@@ -1096,6 +1140,7 @@ export class WebGLPipeline {
 
     if (this.rawTex) gl.deleteTexture(this.rawTex)
     if (this.lutTex) gl.deleteTexture(this.lutTex)
+    if (this.stampTex) gl.deleteTexture(this.stampTex)
     if (this.quadBuf) gl.deleteBuffer(this.quadBuf)
     if (this.quadVao) gl.deleteVertexArray(this.quadVao)
 
