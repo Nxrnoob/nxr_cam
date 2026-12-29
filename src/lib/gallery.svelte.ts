@@ -1,23 +1,35 @@
-export type GalleryMode = 'photo' | 'video'
+import type { Mode } from './types'
 
 export type GalleryItem = {
   id: string
-  type: GalleryMode
+  type: Mode
   blob: Blob
   url: string
   filename: string
   mime: string
   timestamp: number
+  lutName?: string
+  width?: number
+  height?: number
+  burstFrames?: number
 }
 
-let items: GalleryItem[] = $state([])
-let listeners: Set<() => void> = new Set()
+// Single reactive source of truth for captures across App and GalleryView
+export const galleryState = $state<{ items: GalleryItem[] }>({
+  items: [],
+})
 
 function generateId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 }
 
-export function addGalleryItem(type: GalleryMode, blob: Blob, filename: string, mime: string): GalleryItem {
+export function addGalleryItem(
+  type: Mode,
+  blob: Blob,
+  filename: string,
+  mime: string,
+  meta?: { lutName?: string; width?: number; height?: number; burstFrames?: number }
+): GalleryItem {
   const item: GalleryItem = {
     id: generateId(),
     type,
@@ -26,46 +38,34 @@ export function addGalleryItem(type: GalleryMode, blob: Blob, filename: string, 
     filename,
     mime,
     timestamp: Date.now(),
+    ...meta,
   }
-  items = [item, ...items]
-  notify()
+  galleryState.items = [item, ...galleryState.items]
   return item
 }
 
 export function removeGalleryItem(id: string) {
-  const item = items.find((i) => i.id === id)
-  if (item) {
-    URL.revokeObjectURL(item.url)
-    items = items.filter((i) => i.id !== id)
-    notify()
-  }
+  const item = galleryState.items.find((i) => i.id === id)
+  if (!item) return
+  URL.revokeObjectURL(item.url)
+  galleryState.items = galleryState.items.filter((i) => i.id !== id)
 }
 
 export function getGalleryItems(): GalleryItem[] {
-  return items
+  return galleryState.items
 }
 
 export function getGalleryCount(): number {
-  return items.length
+  return galleryState.items.length
 }
 
 export function getLatestItem(): GalleryItem | null {
-  return items[0] ?? null
+  return galleryState.items[0] ?? null
 }
 
 export function clearGallery() {
-  for (const item of items) {
+  for (const item of galleryState.items) {
     URL.revokeObjectURL(item.url)
   }
-  items = []
-  notify()
-}
-
-export function onGalleryChange(callback: () => void): () => void {
-  listeners.add(callback)
-  return () => listeners.delete(callback)
-}
-
-function notify() {
-  for (const cb of listeners) cb()
+  galleryState.items = []
 }

@@ -1,0 +1,230 @@
+import type { LutCatalogFile, LutEntry } from './types'
+
+export const CURATED_LUT_IDS: string[] = [
+  'kodak_portra_400_nc',
+  'kodak_portra_400_vc',
+  'kodak_portra_160_vc',
+  'kodak_ektar_100',
+  'kodak_kodachrome_64',
+  'kodak_tri_x_400',
+  'kodak_2383_constlmap',
+  'fuji_400h',
+  'fuji_velvia_50',
+  'fuji_superia_400',
+  'fuji_neopan_acros_100',
+  'fuji_xtrans_iii_classic_chrome',
+  'fuji_xtrans_iii_astia',
+  'ilford_hp_5_plus_400',
+  'polaroid_690',
+  'polaroid_669',
+]
+
+export const CATEGORY_LABELS: Record<string, string> = {
+  All: 'All',
+  Favorites: 'Fav',
+  'Negative New': 'Negative',
+  'Negative Old': 'Neg Old',
+  'Negative Color': 'Neg Color',
+  Colorslide: 'Slide',
+  Print: 'Print',
+  Bw: 'B&W',
+  Fujixtransiii: 'X-Trans',
+  'Instant Pro': 'Inst Pro',
+  'Instant Consumer': 'Inst Con',
+  Custom: 'Custom',
+}
+
+interface LoadedCatalog {
+  entries: LutEntry[]
+  byId: Map<string, LutEntry>
+  categories: string[]
+  binary: Uint8Array
+}
+
+let catalogPromise: Promise<LoadedCatalog> | null = null
+let cachedCatalog: LoadedCatalog | null = null
+const rgbaCache = new Map<string, Uint8Array>()
+
+export async function loadLutCatalog(): Promise<LoadedCatalog> {
+  if (cachedCatalog) return cachedCatalog
+  if (catalogPromise) return catalogPromise
+
+  catalogPromise = (async () => {
+    const [metaRes, binRes] = await Promise.all([
+      fetch('/luts/catalog.json'),
+      fetch('/luts/film_luts.bin'),
+    ])
+    if (!metaRes.ok || !binRes.ok) {
+      throw new Error(`Failed to load LUT assets (${metaRes.status}/${binRes.status})`)
+    }
+
+    const meta = (await metaRes.json()) as LutCatalogFile
+    const binary = new Uint8Array(await binRes.arrayBuffer())
+    const byId = new Map<string, LutEntry>()
+    const catSet = new Set<string>()
+
+    for (const entry of meta.luts) {
+      byId.set(entry.id, entry)
+      catSet.add(entry.category)
+    }
+
+    const orderedCategories = Array.from(catSet).sort((a, b) => a.localeCompare(b))
+    cachedCatalog = {
+      entries: meta.luts,
+      byId,
+      categories: orderedCategories,
+      binary,
+    }
+    return cachedCatalog
+  })()
+
+  return catalogPromise
+}
+
+export function getLoadedCatalog(): LoadedCatalog | null {
+  return cachedCatalog
+}
+
+export function getLutEntry(id: string | null): LutEntry | null {
+  if (!id || !cachedCatalog) return null
+  return cachedCatalog.byId.get(id) ?? null
+}
+
+/**
+ * Expands packed RGB8 bytes into RGBA8 bytes suitable for WebGL2 gl.texImage3D.
+ * Cached briefly per LUT id so switching back and forth is zero-allocation.
+ */
+export function getLutRgbaData(entry: LutEntry): Uint8Array | null {
+  const cached = rgbaCache.get(entry.id)
+  if (cached) return cached
+
+  let rgb: Uint8Array
+  if (entry.customRgb) {
+    rgb = entry.customRgb
+  } else if (cachedCatalog) {
+    rgb = cachedCatalog.binary.subarray(entry.offset, entry.offset + entry.length)
+  } else {
+    return null
+  }
+
+  const voxelCount = entry.size * entry.size * entry.size
+  if (rgb.length < voxelCount * 3) return null
+
+  const rgba = new Uint8Array(voxelCount * 4)
+  for (let i = 0; i < voxelCount; i++) {
+    const s = i * 3
+    const d = i * 4
+    rgba[d] = rgb[s]
+    rgba[d + 1] = rgb[s + 1]
+    rgba[d + 2] = rgb[s + 2]
+    rgba[d + 3] = 255
+  }
+
+  // Bound cache size so switching across all 296 LUTs stays tiny in RAM
+  if (rgbaCache.size > 48) {
+    const firstKey = rgbaCache.keys().next().value
+    if (firstKey !== undefined) rgbaCache.delete(firstKey)
+  }
+  rgbaCache.set(entry.id, rgba)
+  return rgba
+}
+
+/**
+ * Parses an Adobe .cube 3D LUT file into a LutEntry stored in memory.
+ */
+export function parseCubeLut(text: string, fallbackName = 'Custom LUT'): LutEntry | null {
+  let size = 0
+  let title = fallbackName
+  let domainMin: [number, number, number] = [0, 0, 0]
+  let domainMax: [number, number, number] = [1, 1, 1]
+  const values: number[] = []
+
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const upper = line.toUpperCase()
+
+    if (upper.startsWith('TITLE')) {
+      const m = line.match(/"([^"]+)"/)
+      if (m?.[1]) title = m[1]
+      continue
+    }
+    if (upper.startsWith('LUT_3D_SIZE')) {
+      size = parseInt(line.split(/\s+/)[1] ?? '0', 10)
+      if (!Number.isFinite(size) || size < 2 || size > 65) return null
+      continue
+    }
+    if (upper.startsWith('DOMAIN_MIN')) {
+      const p = line.split(/\s+/).slice(1, 4).map(Number)
+      if (p.length === 3 && p.every(Number.isFinite)) domainMin = [p[0], p[1], p[2]]
+      continue
+    }
+    if (upper.startsWith('DOMAIN_MAX')) {
+      const p = line.split(/\s+/).slice(1, 4).map(Number)
+      if (p.length === 3 && p.every(Number.isFinite)) domainMax = [p[0], p[1], p[2]]
+      continue
+    }
+    if (upper.startsWith('LUT_1D_')) continue
+
+    const parts = line.split(/\s+/)
+    if (parts.length < 3) continue
+    const r = Number(parts[0])
+    const g = Number(parts[1])
+    const b = Number(parts[2])
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) continue
+    values.push(r, g, b)
+  }
+
+  const expected = size * size * size * 3
+  if (size === 0 || values.length < expected) return null
+
+  const rangeR = domainMax[0] - domainMin[0] || 1
+  const rangeG = domainMax[1] - domainMin[1] || 1
+  const rangeB = domainMax[2] - domainMin[2] || 1
+  const rgb = new Uint8Array(expected)
+
+  for (let i = 0; i < expected; i += 3) {
+    const r = Math.max(0, Math.min(1, (values[i] - domainMin[0]) / rangeR))
+    const g = Math.max(0, Math.min(1, (values[i + 1] - domainMin[1]) / rangeG))
+    const b = Math.max(0, Math.min(1, (values[i + 2] - domainMin[2]) / rangeB))
+    rgb[i] = Math.round(r * 255)
+    rgb[i + 1] = Math.round(g * 255)
+    rgb[i + 2] = Math.round(b * 255)
+  }
+
+  const id = `custom_${title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString(36)}`
+  const entry: LutEntry = {
+    id,
+    name: title,
+    category: 'Custom',
+    size,
+    offset: 0,
+    length: expected,
+    customRgb: rgb,
+  }
+
+  if (cachedCatalog) {
+    cachedCatalog.byId.set(id, entry)
+    cachedCatalog.entries = [entry, ...cachedCatalog.entries]
+    if (!cachedCatalog.categories.includes('Custom')) {
+      cachedCatalog.categories = ['Custom', ...cachedCatalog.categories]
+    }
+  }
+
+  return entry
+}
+
+export function getCuratedMatches(entries: LutEntry[]): LutEntry[] {
+  const byId = new Map(entries.map((e) => [e.id, e]))
+  const picked: LutEntry[] = []
+  for (const id of CURATED_LUT_IDS) {
+    const exact = byId.get(id)
+    if (exact) {
+      picked.push(exact)
+      continue
+    }
+    const partial = entries.find((e) => e.id.includes(id))
+    if (partial && !picked.includes(partial)) picked.push(partial)
+  }
+  return picked.length > 0 ? picked : entries.slice(0, 16)
+}

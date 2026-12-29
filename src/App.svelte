@@ -1,81 +1,155 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
-  import { FilterRenderer, type FilterType } from './lib/filterRenderer'
+  import { CameraManager } from './lib/cameraManager'
   import FilterSelector from './lib/FilterSelector.svelte'
   import GalleryView from './lib/GalleryView.svelte'
-  import { addGalleryItem, getLatestItem, getGalleryCount, onGalleryChange, type GalleryItem } from './lib/gallery.svelte'
+  import RangeSlider from './lib/RangeSlider.svelte'
+  import { addGalleryItem, galleryState, type GalleryItem } from './lib/gallery.svelte'
+  import {
+    CATEGORY_LABELS,
+    getCuratedMatches,
+    loadLutCatalog,
+    parseCubeLut,
+  } from './lib/lutCatalog'
+  import { scheduleThumbnailBatch } from './lib/lutThumbnails'
+  import {
+    DEFAULT_GRADE,
+    DEFAULT_QUALITY,
+    RESOLUTION_PRESETS,
+    type CaptureFormat,
+    type Facing,
+    type GradeParams,
+    type GridMode,
+    type LutEntry,
+    type Mode,
+    type ResolutionPreset,
+    type StreamStats,
+    type UvcCapabilities,
+  } from './lib/types'
+  import { VideoRecorderController } from './lib/videoRecorder'
+  import { WebGLPipeline } from './lib/webglPipeline'
 
-  type Mode = 'photo' | 'video'
-  type Facing = 'user' | 'environment'
   type BootState = 'loading' | 'ready' | 'blocked' | 'nocam' | 'error'
+  type ToolsTab = 'film' | 'quality'
+  type FlashMode = 'off' | 'white' | 'warm'
 
-  type Capture = {
-    type: Mode
-    blob: Blob
-    url: string
-    filename: string
-    mime: string
-  }
-
-  const SETTINGS_KEY = 'nxr-cam-settings-v1'
-  const VIDEO_LIMITS = [15, 20, 30]
+  const SETTINGS_KEY = 'nxr-cam-settings-v2'
+  const VIDEO_LIMITS = [15, 30, 60]
+  const BURST_OPTIONS = [4, 6, 8, 12]
+  const DIAL_TICKS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5]
 
   let mode: Mode = $state('photo')
   let facing: Facing = $state('user')
-  let mirrorPreview = $state(true)
   let audioEnabled = $state(false)
   let soundEnabled = $state(false)
-  let preferFullscreen = $state(true)
-  let maxVideoSeconds = $state(20)
-  let activeFilter: FilterType = $state('original')
+  let maxVideoSeconds = $state(30)
+  let selectedPresetIndex = $state(2)
+  let currentDeviceId = $state('')
+  let flashMode: FlashMode = $state('off')
+  let flashScreenActive = $state(false)
+
+  let grade: GradeParams = $state({ ...DEFAULT_GRADE })
+  let quality = $state({ ...DEFAULT_QUALITY })
+  let fitFrame = $state(false)
+  let gridMode: GridMode = $state('off')
+  let splitCompare = $state(false)
+  let splitPos = $state(0.5)
+  let draggingSplit = $state(false)
+
+  // Both drawers CLOSED by default for a pure unobstructed viewfinder
+  let toolsOpen = $state(false)
+  let stocksOpen = $state(false)
+  let toolsTab: ToolsTab = $state('film')
+
+  let allLuts: LutEntry[] = $state([])
+  let lutCategories: string[] = $state([])
+  let selectedCategory = $state('Curated')
+  let lutSearch = $state('')
+  let favorites: string[] = $state([])
+  let thumbUrls: Record<string, string> = $state({})
 
   let bootState: BootState = $state('loading')
-  let message = $state('Starting camera...')
+  let message = $state('Starting camera')
   let note = $state('')
   let noteTimeout: number | undefined
-  let privacyVisible = $state(false)
-  let privacyTimeout: number | undefined
+  let barrelLoud = $state(false)
+  let barrelTimeout: number | undefined
 
-  let settingsOpen = $state(false)
   let reviewOpen = $state(false)
+  let reviewItem: GalleryItem | null = $state(null)
   let galleryOpen = $state(false)
-  let shutterRingActive = $state(false)
+  let shutterFlash = $state(false)
+  let isCapturingBurst = $state(false)
 
   let isRecording = $state(false)
   let recordingSeconds = $state(0)
-
-  let lastCapture: Capture | null = $state(null)
-  let galleryCount = $state(0)
-
-  let videoEl: HTMLVideoElement | null = $state(null)
-  let canvasEl: HTMLCanvasElement | null = $state(null)
-  let stream: MediaStream | null = $state(null)
-  let recorder: MediaRecorder | null = $state(null)
-  let recordedChunks: Blob[] = $state([])
-  let filterRenderer: FilterRenderer | null = $state(null)
-  let canvasStream: MediaStream | null = $state(null)
+  let webglSupported = $state(true)
+  let liveFps = $state(0)
 
   let videoInputs: MediaDeviceInfo[] = $state([])
-  let currentDeviceId = ''
-
-  let recordingInterval: number | undefined
-  let autoStopTimeout: number | undefined
-  let fallbackMimeUsed = $state(false)
-
-  let wakeLock: any = null
+  let streamStats: StreamStats = $state({
+    width: 0,
+    height: 0,
+    fps: 0,
+    deviceLabel: 'Camera',
+    deviceId: '',
+  })
+  let uvcCaps: UvcCapabilities = $state({})
   let fullscreenActive = $state(false)
 
-  let zoomSupported = $state(false)
-  let zoomMin = $state(1)
-  let zoomMax = $state(1)
-  let zoomStep = $state(0.1)
-  let zoomValue = $state(1)
-  let pinchStartDistance = $state(0)
-  let pinchStartZoom = $state(1)
+  const camera = new CameraManager()
+  const recorder = new VideoRecorderController()
+  // $state.raw so Svelte 5 effects always re-run when WebGL pipeline mounts/unmounts
+  let pipeline: WebGLPipeline | null = $state.raw(null)
+  let videoEl: HTMLVideoElement | null = $state(null)
+  let canvasEl: HTMLCanvasElement | null = $state(null)
+  let shellEl: HTMLDivElement | null = $state(null)
+  let fileInputEl: HTMLInputElement | null = $state(null)
+  let searchEl: HTMLInputElement | null = $state(null)
+  let recordingInterval: number | undefined
+  let autoStopTimeout: number | undefined
+  let cancelThumbs: (() => void) | null = null
+  let wheelCooldown = 0
+  let wakeLock: WakeLockSentinel | null = null
 
-  let webglSupported = $state(true)
+  const galleryCount = $derived(galleryState.items.length)
+  const latestCapture = $derived(galleryState.items[0] ?? null)
 
-  function setNote(text: string, timeout = 2400) {
+  const activeLutEntry = $derived(
+    grade.lutId ? allLuts.find((l) => l.id === grade.lutId) ?? null : null
+  )
+
+  const visibleLuts = $derived.by(() => {
+    const q = lutSearch.trim().toLowerCase()
+    let pool: LutEntry[]
+    if (selectedCategory === 'Curated') {
+      pool = q ? allLuts : getCuratedMatches(allLuts)
+    } else if (selectedCategory === 'Favorites') {
+      pool = allLuts.filter((l) => favorites.includes(l.id))
+    } else if (selectedCategory === 'All') {
+      pool = allLuts
+    } else {
+      pool = allLuts.filter((l) => l.category === selectedCategory)
+    }
+    if (!q) return pool
+    return pool.filter(
+      (l) => l.name.toLowerCase().includes(q) || l.category.toLowerCase().includes(q)
+    )
+  })
+
+  const categoryTabs = $derived([
+    'Curated',
+    'Favorites',
+    ...lutCategories.filter((c) => c !== 'Custom'),
+    ...(allLuts.some((l) => l.category === 'Custom') ? ['Custom'] : []),
+    'All',
+  ])
+
+  function activePreset(): ResolutionPreset {
+    return RESOLUTION_PRESETS[selectedPresetIndex] ?? RESOLUTION_PRESETS[2]
+  }
+
+  function setNote(text: string, timeout = 1800) {
     note = text
     window.clearTimeout(noteTimeout)
     noteTimeout = window.setTimeout(() => {
@@ -83,25 +157,41 @@
     }, timeout)
   }
 
+  function pingBarrel() {
+    barrelLoud = true
+    window.clearTimeout(barrelTimeout)
+    barrelTimeout = window.setTimeout(() => {
+      barrelLoud = false
+    }, 1500)
+  }
+
   function loadSettings() {
     try {
       const raw = localStorage.getItem(SETTINGS_KEY)
       if (!raw) return
-      const parsed = JSON.parse(raw)
-
-      if (parsed.mode === 'photo' || parsed.mode === 'video') mode = parsed.mode
-      if (parsed.facing === 'user' || parsed.facing === 'environment') facing = parsed.facing
-      if (typeof parsed.mirrorPreview === 'boolean') mirrorPreview = parsed.mirrorPreview
-      if (typeof parsed.audioEnabled === 'boolean') audioEnabled = parsed.audioEnabled
-      if (typeof parsed.soundEnabled === 'boolean') soundEnabled = parsed.soundEnabled
-      if (typeof parsed.preferFullscreen === 'boolean') preferFullscreen = parsed.preferFullscreen
-      if (VIDEO_LIMITS.includes(parsed.maxVideoSeconds)) maxVideoSeconds = parsed.maxVideoSeconds
-      if (typeof parsed.currentDeviceId === 'string') currentDeviceId = parsed.currentDeviceId
-      if (typeof parsed.activeFilter === 'string' && ['original', 'vhs', 'sepia', 'hicontrast', 'noise'].includes(parsed.activeFilter)) {
-        activeFilter = parsed.activeFilter as FilterType
+      const p = JSON.parse(raw)
+      if (p.mode === 'photo' || p.mode === 'video') mode = p.mode
+      if (p.facing === 'user' || p.facing === 'environment') facing = p.facing
+      if (typeof p.audioEnabled === 'boolean') audioEnabled = p.audioEnabled
+      if (typeof p.soundEnabled === 'boolean') soundEnabled = p.soundEnabled
+      if (typeof p.fitFrame === 'boolean') fitFrame = p.fitFrame
+      if (p.flashMode === 'off' || p.flashMode === 'white' || p.flashMode === 'warm') flashMode = p.flashMode
+      if (VIDEO_LIMITS.includes(p.maxVideoSeconds)) maxVideoSeconds = p.maxVideoSeconds
+      if (typeof p.selectedPresetIndex === 'number' && RESOLUTION_PRESETS[p.selectedPresetIndex]) {
+        selectedPresetIndex = p.selectedPresetIndex
+      }
+      if (typeof p.currentDeviceId === 'string') currentDeviceId = p.currentDeviceId
+      if (Array.isArray(p.favorites)) {
+        favorites = p.favorites.filter((x: unknown): x is string => typeof x === 'string')
+      }
+      if (p.quality && typeof p.quality === 'object') {
+        quality = { ...DEFAULT_QUALITY, ...p.quality }
+      }
+      if (p.grade && typeof p.grade === 'object') {
+        grade = { ...DEFAULT_GRADE, ...p.grade }
       }
     } catch {
-      setNote('Could not restore settings')
+      // ignore corrupted storage
     }
   }
 
@@ -112,18 +202,77 @@
         JSON.stringify({
           mode,
           facing,
-          mirrorPreview,
           audioEnabled,
           soundEnabled,
-          preferFullscreen,
+          fitFrame,
+          flashMode,
           maxVideoSeconds,
+          selectedPresetIndex,
           currentDeviceId,
-          activeFilter,
+          favorites,
+          quality: $state.snapshot(quality),
+          grade: $state.snapshot(grade),
         })
       )
     } catch {
-      // no-op
+      // ignore
     }
+  })
+
+  // Read ALL reactive deps BEFORE the null guard so Svelte 5 always tracks them
+  $effect(() => {
+    const snapGrade = $state.snapshot(grade)
+    const snapQuality = $state.snapshot(quality)
+    const cmp = splitCompare
+    const pos = splitPos
+    const p = pipeline
+    if (!p) return
+    p.setGrade(snapGrade)
+    p.setQuality(snapQuality)
+    p.setSplitCompare(cmp, pos)
+  })
+
+  $effect(() => {
+    const lut = activeLutEntry
+    const p = pipeline
+    if (!p) return
+    p.setLut(lut)
+  })
+
+  function stopThumbJob() {
+    if (cancelThumbs) {
+      cancelThumbs()
+      cancelThumbs = null
+    }
+  }
+
+  // Non-blocking async thumbnail generation (2 LUTs per rAF slice after drawer slides open)
+  $effect(() => {
+    const open = stocksOpen
+    const ready = bootState === 'ready'
+    const list = visibleLuts
+    const mirror = quality.mirrorPreview
+    const v = videoEl
+    const blocked = galleryOpen || reviewOpen
+
+    if (!open || !ready || !v || blocked) {
+      stopThumbJob()
+      return
+    }
+
+    stopThumbJob()
+    cancelThumbs = scheduleThumbnailBatch({
+      video: v,
+      mirror,
+      luts: list,
+      existing: thumbUrls,
+      delayMs: 180,
+      onBatch: (chunk) => {
+        thumbUrls = { ...thumbUrls, ...chunk }
+      },
+    })
+
+    return () => stopThumbJob()
   })
 
   function timestamp() {
@@ -131,308 +280,286 @@
   }
 
   function filenameFor(kind: Mode, mime: string) {
-    const ext = mime.includes('mp4') ? 'mp4' : mime.includes('webm') ? 'webm' : kind === 'photo' ? 'jpg' : 'mp4'
-    return `${kind}-${timestamp()}.${ext}`
+    const ext = mime.includes('png')
+      ? 'png'
+      : mime.includes('webp')
+        ? 'webp'
+        : mime.includes('mp4')
+          ? 'mp4'
+          : mime.includes('webm')
+            ? 'webm'
+            : kind === 'photo'
+              ? 'jpg'
+              : 'webm'
+    const tag = activeLutEntry ? `-${activeLutEntry.id}` : ''
+    return `${kind}${tag}-${timestamp()}.${ext}`
   }
 
-  function stopStream() {
-    if (!stream) return
-    for (const track of stream.getTracks()) track.stop()
-    stream = null
-  }
-
-  async function bindStreamToVideoElement() {
-    if (!videoEl || !stream) return
-
-    if (videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream
-    }
-
-    try {
-      await videoEl.play()
-    } catch {
-      // autoplay blocked until user interaction
+  function destroyPipeline() {
+    if (pipeline) {
+      pipeline.destroy()
+      pipeline = null
     }
   }
 
-  async function refreshVideoDevices() {
-    const devices = await navigator.mediaDevices.enumerateDevices()
-    videoInputs = devices.filter((d) => d.kind === 'videoinput')
-  }
+  function mountPipeline() {
+    if (!canvasEl || !videoEl) return
+    destroyPipeline()
 
-  function resetZoomState() {
-    zoomSupported = false
-    zoomMin = 1
-    zoomMax = 1
-    zoomStep = 0.1
-    zoomValue = 1
-    pinchStartDistance = 0
-    pinchStartZoom = 1
-  }
-
-  async function detectZoomSupport() {
-    resetZoomState()
-
-    const track = stream?.getVideoTracks()[0]
-    if (!track) return
-
-    const capabilities = track.getCapabilities() as any
-    if (capabilities?.zoom && typeof capabilities.zoom.min === 'number') {
-      zoomSupported = true
-      zoomMin = capabilities.zoom.min
-      zoomMax = capabilities.zoom.max
-      zoomStep = capabilities.zoom.step || 0.1
-
-      const settings = track.getSettings() as any
-      zoomValue = typeof settings.zoom === 'number' ? settings.zoom : zoomMin
+    pipeline = new WebGLPipeline(
+      canvasEl,
+      $state.snapshot(grade),
+      $state.snapshot(quality),
+      (fps) => {
+        liveFps = fps
+      }
+    )
+    webglSupported = pipeline.isSupported()
+    if (webglSupported) {
+      pipeline.setSplitCompare(splitCompare, splitPos)
+      pipeline.setLut(activeLutEntry)
+      pipeline.startRenderLoop(videoEl)
     }
   }
 
-  async function applyZoom(value: number) {
-    if (!zoomSupported) return
-    const track = stream?.getVideoTracks()[0]
-    if (!track) return
-
-    const clamped = Math.max(zoomMin, Math.min(zoomMax, value))
-    try {
-      await track.applyConstraints({
-        advanced: [{ zoom: clamped } as any],
-      })
-      zoomValue = clamped
-    } catch {
-      // ignore unsupported constraint errors
-    }
-  }
-
-  function touchDistance(touchA: Touch, touchB: Touch) {
-    const dx = touchA.clientX - touchB.clientX
-    const dy = touchA.clientY - touchB.clientY
-    return Math.sqrt(dx * dx + dy * dy)
-  }
-
-  function handleTouchStart(event: TouchEvent) {
-    if (!zoomSupported || event.touches.length !== 2) return
-    pinchStartDistance = touchDistance(event.touches[0], event.touches[1])
-    pinchStartZoom = zoomValue
-  }
-
-  async function handleTouchMove(event: TouchEvent) {
-    if (!zoomSupported || event.touches.length !== 2 || pinchStartDistance <= 0) return
-    const nextDistance = touchDistance(event.touches[0], event.touches[1])
-    const scale = nextDistance / pinchStartDistance
-    const rawZoom = pinchStartZoom * scale
-    await applyZoom(rawZoom)
-  }
-
-  function handleTouchEnd() {
-    pinchStartDistance = 0
-  }
-
-  async function startCamera() {
+  async function startCamera(preserveDevice = true) {
+    destroyPipeline()
     bootState = 'loading'
-    message = 'Starting camera...'
-
-    stopStream()
-    resetZoomState()
+    message = 'Starting camera'
 
     try {
-      let constraints: MediaStreamConstraints = {
-        video: currentDeviceId
-          ? { deviceId: { exact: currentDeviceId } }
-          : {
-              facingMode: { ideal: facing },
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-            },
-        audio: audioEnabled,
+      const stream = await camera.startVideo({
+        deviceId: preserveDevice && currentDeviceId ? currentDeviceId : undefined,
+        facing,
+        preset: activePreset(),
+      })
+
+      videoInputs = await camera.listVideoDevices()
+      if (videoInputs.length === 0) {
+        camera.stopVideo()
+        bootState = 'nocam'
+        message = 'No camera detected'
+        return
       }
 
-      try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints)
-      } catch (initialError) {
-        if (currentDeviceId) {
-          currentDeviceId = ''
-          constraints = {
-            video: {
-              facingMode: { ideal: facing },
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-            },
-            audio: audioEnabled,
-          }
-          stream = await navigator.mediaDevices.getUserMedia(constraints)
-        } else {
-          throw initialError
+      streamStats = camera.getStreamStats()
+      if (streamStats.deviceId) currentDeviceId = streamStats.deviceId
+      uvcCaps = camera.getCapabilities()
+
+      if (audioEnabled) {
+        try {
+          await camera.enableAudio()
+        } catch {
+          audioEnabled = false
         }
       }
 
-      if (!stream) {
-        throw new Error('camera-stream-unavailable')
-      }
-
-      await refreshVideoDevices()
-      if (videoInputs.length === 0) {
-        stopStream()
-        bootState = 'nocam'
-        message = 'No camera device detected.'
-        return
-      }
-
-      const activeTrack = stream.getVideoTracks()[0]
-      const settings = activeTrack?.getSettings()
-      if (settings?.deviceId) currentDeviceId = settings.deviceId
-
       bootState = 'ready'
       reviewOpen = false
-      await bindStreamToVideoElement()
-      await detectZoomSupport()
-      await requestWakeLock()
+      await tick()
 
-      await tick()
-      await tick()
-      if (canvasEl && videoEl && !filterRenderer) {
-        initFilterRenderer()
+      if (videoEl) {
+        videoEl.srcObject = stream
+        try {
+          await videoEl.play()
+        } catch {
+          // autoplay gate
+        }
+        streamStats = camera.getStreamStats()
+        uvcCaps = camera.getCapabilities()
       }
 
-      if (preferFullscreen) {
-        setNote('Tap viewfinder for fullscreen')
+      if (canvasEl && videoEl) {
+        mountPipeline()
       }
-    } catch (error: any) {
-      if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+
+      void requestWakeLock()
+    } catch (err: unknown) {
+      const name = (err as { name?: string })?.name
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
         bootState = 'blocked'
-        message = 'Camera access denied. Enable permission in browser settings and retry.'
+        message = 'Camera permission denied'
         return
       }
-
-      if (error?.name === 'NotFoundError' || error?.name === 'DevicesNotFoundError') {
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         bootState = 'nocam'
-        message = 'No camera available on this device.'
+        message = 'No camera found'
         return
       }
-
       bootState = 'error'
-      message = 'Could not start camera. Close other camera apps and retry.'
-    }
-  }
-
-  function initFilterRenderer() {
-    if (!canvasEl || !videoEl) return
-
-    filterRenderer = new FilterRenderer(canvasEl)
-    webglSupported = filterRenderer.isSupported()
-
-    if (webglSupported) {
-      filterRenderer.setFilter(activeFilter)
-      filterRenderer.startRenderLoop(videoEl)
+      message = 'Could not start camera'
     }
   }
 
   async function switchCamera() {
     if (bootState !== 'ready') return
-
     if (videoInputs.length > 1) {
-      const currentIndex = videoInputs.findIndex((d) => d.deviceId === currentDeviceId)
-      const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % videoInputs.length
-      currentDeviceId = videoInputs[nextIndex]?.deviceId || ''
+      const idx = videoInputs.findIndex((d) => d.deviceId === currentDeviceId)
+      currentDeviceId = videoInputs[(idx + 1) % videoInputs.length]?.deviceId ?? ''
+      await startCamera(true)
     } else {
       facing = facing === 'user' ? 'environment' : 'user'
       currentDeviceId = ''
+      await startCamera(false)
     }
+  }
 
-    await startCamera()
+  async function changeResolution(index: number) {
+    selectedPresetIndex = index
+    if (bootState !== 'ready') return
+    const ok = await camera.applyResolution(activePreset())
+    if (ok) {
+      await tick()
+      streamStats = camera.getStreamStats()
+      uvcCaps = camera.getCapabilities()
+      pipeline?.resetHistory()
+      setNote(`${streamStats.width}x${streamStats.height}`)
+    } else {
+      await startCamera(true)
+    }
+  }
+
+  async function toggleAudio() {
+    audioEnabled = !audioEnabled
+    if (!audioEnabled) {
+      camera.stopAudio()
+      return
+    }
+    try {
+      await camera.enableAudio()
+    } catch {
+      audioEnabled = false
+      setNote('Mic denied')
+    }
+  }
+
+  async function applyUvc(key: string, value: number | string) {
+    const ok = await camera.applyUvcControl(key, value)
+    if (ok) uvcCaps = camera.getCapabilities()
+  }
+
+  function cycleModeCap(key: string, cap?: { modes: string[]; value: string }) {
+    if (!cap || cap.modes.length < 2) return
+    const nextIdx = (cap.modes.indexOf(cap.value) + 1) % cap.modes.length
+    void applyUvc(key, cap.modes[nextIdx])
+  }
+
+  function cycleFlash() {
+    flashMode = flashMode === 'off' ? 'white' : flashMode === 'white' ? 'warm' : 'off'
+    setNote(flashMode === 'off' ? 'Flash off' : flashMode === 'white' ? 'Flash white' : 'Flash warm')
+  }
+
+  function cycleGrid() {
+    gridMode = gridMode === 'off' ? 'thirds' : gridMode === 'thirds' ? 'crosshair' : 'off'
   }
 
   function triggerCaptureFeedback() {
-    shutterRingActive = false
+    shutterFlash = false
     window.setTimeout(() => {
-      shutterRingActive = true
-      window.setTimeout(() => {
-        shutterRingActive = false
-      }, 300)
+      shutterFlash = true
+      window.setTimeout(() => (shutterFlash = false), 220)
     }, 0)
 
     if (soundEnabled) {
-      const audioCtx = new AudioContext()
-      const oscillator = audioCtx.createOscillator()
-      const gainNode = audioCtx.createGain()
-
-      oscillator.type = 'triangle'
-      oscillator.frequency.value = 1200
-      gainNode.gain.value = 0.015
-
-      oscillator.connect(gainNode)
-      gainNode.connect(audioCtx.destination)
-      oscillator.start()
-      oscillator.stop(audioCtx.currentTime + 0.035)
-      oscillator.onended = () => {
-        void audioCtx.close()
+      try {
+        const audioCtx = new AudioContext()
+        const osc = audioCtx.createOscillator()
+        const gain = audioCtx.createGain()
+        osc.type = 'triangle'
+        osc.frequency.value = 1150
+        gain.gain.value = 0.015
+        osc.connect(gain)
+        gain.connect(audioCtx.destination)
+        osc.start()
+        osc.stop(audioCtx.currentTime + 0.035)
+        osc.onended = () => void audioCtx.close()
+      } catch {
+        // ignored
       }
     }
   }
 
   async function capturePhoto() {
-    if (bootState !== 'ready') return
+    if (bootState !== 'ready' || !videoEl || isCapturingBurst) return
 
-    if (preferFullscreen) {
-      await enterFullscreen()
+    const useScreenFlash = flashMode !== 'off'
+    if (useScreenFlash) {
+      flashScreenActive = true
+      await new Promise((r) => window.setTimeout(r, 320))
     }
 
     let blob: Blob | null = null
+    let width = videoEl.videoWidth
+    let height = videoEl.videoHeight
+    let frames = 1
 
-    if (webglSupported && filterRenderer && canvasEl) {
-      blob = await filterRenderer.captureFrame('image/jpeg', 0.92)
-    } else if (videoEl) {
-      const width = videoEl.videoWidth
-      const height = videoEl.videoHeight
-      if (!width || !height) return
-
-      const canvas = document.createElement('canvas')
-      canvas.width = width
-      canvas.height = height
-
-      const context = canvas.getContext('2d')
-      if (!context) return
-
-      context.drawImage(videoEl, 0, 0, width, height)
-
-      blob = await new Promise((resolve) => {
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
-      })
+    try {
+      if (webglSupported && pipeline) {
+        if (quality.burstEnabled) {
+          isCapturingBurst = true
+          try {
+            const res = await pipeline.captureBurstFrame(
+              videoEl,
+              quality.burstFrames,
+              quality.captureFormat,
+              quality.captureQuality
+            )
+            if (res) {
+              blob = res.blob
+              width = res.width
+              height = res.height
+              frames = res.frames
+            }
+          } finally {
+            isCapturingBurst = false
+          }
+        } else {
+          const res = await pipeline.captureSingleFrame(
+            videoEl,
+            quality.captureFormat,
+            quality.captureQuality
+          )
+          if (res) {
+            blob = res.blob
+            width = res.width
+            height = res.height
+          }
+        }
+      } else if (width && height) {
+        const offscreen = document.createElement('canvas')
+        offscreen.width = width
+        offscreen.height = height
+        const ctx = offscreen.getContext('2d')
+        if (!ctx) return
+        if (quality.mirrorCapture) {
+          ctx.translate(width, 0)
+          ctx.scale(-1, 1)
+        }
+        ctx.drawImage(videoEl, 0, 0, width, height)
+        blob = await new Promise((resolve) =>
+          offscreen.toBlob(
+            (b) => resolve(b),
+            quality.captureFormat,
+            quality.captureFormat === 'image/png' ? undefined : quality.captureQuality
+          )
+        )
+      }
+    } finally {
+      if (useScreenFlash) flashScreenActive = false
     }
 
     if (!blob) return
-
     triggerCaptureFeedback()
 
-    const capture: Capture = {
-      type: 'photo',
-      blob,
-      url: URL.createObjectURL(blob),
-      filename: filenameFor('photo', blob.type || 'image/jpeg'),
-      mime: blob.type || 'image/jpeg',
-    }
-
-    disposeCapture()
-    lastCapture = capture
-    addGalleryItem(capture.type, capture.blob, capture.filename, capture.mime)
-    galleryCount = getGalleryCount()
+    const mime = blob.type || quality.captureFormat
+    reviewItem = addGalleryItem('photo', blob, filenameFor('photo', mime), mime, {
+      lutName: activeLutEntry?.name ?? 'Raw',
+      width,
+      height,
+      burstFrames: frames > 1 ? frames : undefined,
+    })
     reviewOpen = true
-  }
-
-  function supportedVideoMime() {
-    const options = [
-      'video/mp4;codecs=h264,aac',
-      'video/mp4',
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm',
-    ]
-
-    for (const candidate of options) {
-      if (MediaRecorder.isTypeSupported(candidate)) return candidate
-    }
-
-    return ''
+    if (frames > 1) setNote(`${frames}f stack`)
   }
 
   function clearRecordingTimers() {
@@ -442,571 +569,876 @@
     autoStopTimeout = undefined
   }
 
-  function startRecordingTimers() {
-    recordingSeconds = 0
-    recordingInterval = window.setInterval(() => {
-      recordingSeconds += 1
-    }, 1000)
+  function startRecording() {
+    if (bootState !== 'ready' || !canvasEl || isRecording) return
 
-    const limitMs = maxVideoSeconds * 1000
-    console.log('[CAM] Auto-stop set for', maxVideoSeconds, 'seconds')
-    autoStopTimeout = window.setTimeout(async () => {
-      console.log('[CAM] Auto-stop timeout triggered')
-      await stopRecording()
-    }, limitMs)
-  }
+    const ok = recorder.start({
+      canvas: canvasEl,
+      audioTrack: audioEnabled ? camera.getAudioTrack() : null,
+      fps: streamStats.fps || activePreset().frameRate,
+      width: canvasEl.width || streamStats.width,
+      height: canvasEl.height || streamStats.height,
+      onStop: (result) => {
+        clearRecordingTimers()
+        isRecording = false
+        if (!result) return
+        triggerCaptureFeedback()
+        reviewItem = addGalleryItem(
+          'video',
+          result.blob,
+          filenameFor('video', result.mime),
+          result.mime,
+          {
+            lutName: activeLutEntry?.name ?? 'Raw',
+            width: canvasEl?.width,
+            height: canvasEl?.height,
+          }
+        )
+        reviewOpen = true
+      },
+    })
 
-  async function startRecording() {
-    if (bootState !== 'ready' || !stream || isRecording) return
-
-    if (preferFullscreen) {
-      await enterFullscreen()
-    }
-
-    const mimeType = supportedVideoMime()
-    if (!mimeType) {
-      setNote('This browser cannot record video')
+    if (!ok) {
+      setNote('Recording unavailable')
       return
     }
 
-    fallbackMimeUsed = false
-    if (!mimeType.includes('mp4')) {
-      fallbackMimeUsed = true
-      setNote('Recording in WebM')
-    }
-
-    recordedChunks = []
-
-    let captureStream = stream
-    if (webglSupported && canvasEl) {
-      const audioTracks = stream.getAudioTracks()
-      canvasStream = canvasEl.captureStream(30)
-      for (const track of audioTracks) {
-        canvasStream.addTrack(track)
-      }
-      captureStream = canvasStream
-    }
-
-    recorder = new MediaRecorder(captureStream, mimeType ? { mimeType } : undefined)
-    recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) recordedChunks.push(event.data)
-    }
-
-    recorder.onstop = () => {
-      console.log('[CAM] recorder.onstop fired, isRecording was:', isRecording)
-      const wasRecording = isRecording
-      clearRecordingTimers()
-      isRecording = false
-
-      if (!wasRecording || recordedChunks.length === 0) {
-        console.log('[CAM] onstop: not processing')
-        return
-      }
-
-      const finalMime = recorder?.mimeType || (fallbackMimeUsed ? 'video/webm' : 'video/mp4')
-      const blob = new Blob(recordedChunks, { type: finalMime })
-
-      triggerCaptureFeedback()
-
-      const capture: Capture = {
-        type: 'video',
-        blob,
-        url: URL.createObjectURL(blob),
-        filename: filenameFor('video', finalMime),
-        mime: finalMime,
-      }
-
-      disposeCapture()
-      lastCapture = capture
-      addGalleryItem(capture.type, capture.blob, capture.filename, capture.mime)
-      galleryCount = getGalleryCount()
-      reviewOpen = true
-    }
-
-    recorder.start()
     isRecording = true
     reviewOpen = false
-    startRecordingTimers()
+    recordingSeconds = 0
+    recordingInterval = window.setInterval(() => (recordingSeconds += 1), 1000)
+    autoStopTimeout = window.setTimeout(() => recorder.stop(), maxVideoSeconds * 1000)
   }
 
-  async function stopRecording() {
-    console.log('[CAM] stopRecording called, recorder state:', !!recorder, 'isRecording:', isRecording)
-    
-    if (!recorder) {
-      console.log('[CAM] No recorder, forcing stop')
-      isRecording = false
-      clearRecordingTimers()
-      return
-    }
-    
-    if (!isRecording) {
-      console.log('[CAM] Not recording, forcing stop')
-      isRecording = false
-      clearRecordingTimers()
-      return
-    }
-    
-    console.log('[CAM] Calling recorder.stop()')
-    // Don't clear timers or isRecording here - let onstop handler do it
-    recorder.stop()
+  function runPrimaryAction() {
+    if (mode === 'photo') void capturePhoto()
+    else if (isRecording) recorder.stop()
+    else startRecording()
   }
 
-  async function toggleRecording() {
-    console.log('[CAM] toggleRecording isRecording:', isRecording)
-    if (isRecording) {
-      console.log('[CAM] Calling stopRecording')
-      await stopRecording()
+  function toggleFavorite(id: string) {
+    favorites = favorites.includes(id) ? favorites.filter((f) => f !== id) : [id, ...favorites]
+  }
+
+  function cycleLut(dir: 1 | -1) {
+    const list = visibleLuts
+    if (list.length === 0) return
+    if (!grade.lutId) {
+      grade.lutId = dir === 1 ? list[0].id : list[list.length - 1].id
     } else {
-      console.log('[CAM] Calling startRecording')
-      await startRecording()
+      const idx = list.findIndex((l) => l.id === grade.lutId)
+      if (idx === -1) {
+        grade.lutId = list[0].id
+      } else {
+        const next = idx + dir
+        grade.lutId = next < 0 || next >= list.length ? null : list[next].id
+      }
+    }
+    pingBarrel()
+  }
+
+  function handleBarrelWheel(e: WheelEvent) {
+    if (toolsOpen || stocksOpen || galleryOpen || reviewOpen) return
+    const now = performance.now()
+    if (now - wheelCooldown < 90) return
+    wheelCooldown = now
+    cycleLut(e.deltaY > 0 ? 1 : -1)
+  }
+
+  function resetGrade() {
+    grade = { ...DEFAULT_GRADE, lutId: grade.lutId }
+    setNote('Grade reset')
+  }
+
+  function autoAllUvc() {
+    if (uvcCaps.exposureMode?.modes.includes('continuous')) void applyUvc('exposureMode', 'continuous')
+    if (uvcCaps.whiteBalanceMode?.modes.includes('continuous')) void applyUvc('whiteBalanceMode', 'continuous')
+    if (uvcCaps.focusMode?.modes.includes('continuous')) void applyUvc('focusMode', 'continuous')
+    setNote('Sensor auto')
+  }
+
+  async function handleCubeUpload(event: Event) {
+    const input = event.target as HTMLInputElement
+    const file = input.files?.[0]
+    if (!file) return
+    try {
+      const entry = parseCubeLut(await file.text(), file.name.replace(/\.cube$/i, ''))
+      if (!entry) {
+        setNote('Invalid .cube')
+        return
+      }
+      allLuts = [entry, ...allLuts]
+      if (!lutCategories.includes('Custom')) lutCategories = ['Custom', ...lutCategories]
+      selectedCategory = 'Custom'
+      grade.lutId = entry.id
+      pingBarrel()
+    } finally {
+      input.value = ''
     }
   }
 
-  function disposeCapture() {
-    if (lastCapture?.url) URL.revokeObjectURL(lastCapture.url)
-    lastCapture = null
-  }
-
-  function closeReview() {
-    reviewOpen = false
-  }
-
-  function downloadCapture() {
-    if (!lastCapture) return
-
+  function downloadCapture(item: GalleryItem | null) {
+    if (!item) return
     const link = document.createElement('a')
-    link.href = lastCapture.url
-    link.download = lastCapture.filename
+    link.href = item.url
+    link.download = item.filename
     document.body.append(link)
     link.click()
     link.remove()
   }
 
-  async function shareCapture() {
-    if (!lastCapture || !navigator.share) return
-
-    const file = new File([lastCapture.blob], lastCapture.filename, { type: lastCapture.mime })
-    const canShareFiles = navigator.canShare?.({ files: [file] }) ?? false
-    if (!canShareFiles) {
-      setNote('Share not available')
-      return
-    }
-
+  async function shareCapture(item: GalleryItem | null) {
+    if (!item || !navigator.share) return
+    const file = new File([item.blob], item.filename, { type: item.mime })
+    if (!(navigator.canShare?.({ files: [file] }) ?? false)) return
     try {
-      await navigator.share({ files: [file], title: lastCapture.filename })
+      await navigator.share({ files: [file], title: item.filename })
     } catch {
-      // user canceled share
+      // canceled
     }
   }
 
-  async function toggleAudio() {
-    audioEnabled = !audioEnabled
-    await startCamera()
-  }
-
-  async function enterFullscreen() {
-    if (!document.fullscreenElement) {
-      try {
-        await document.documentElement.requestFullscreen()
-      } catch {
-        setNote('Fullscreen blocked')
-      }
-    }
-  }
-
-  async function exitFullscreen() {
-    if (!document.fullscreenElement) return
+  async function toggleFullscreen() {
     try {
-      await document.exitFullscreen()
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen()
+      else await document.exitFullscreen()
     } catch {
-      // ignore
+      setNote('Fullscreen blocked')
     }
+  }
+
+  function updateSplitFromPointer(clientX: number) {
+    if (!shellEl) return
+    const rect = shellEl.getBoundingClientRect()
+    splitPos = Math.max(0.05, Math.min(0.95, (clientX - rect.left) / (rect.width || 1)))
+  }
+
+  function onSplitDown(e: PointerEvent) {
+    draggingSplit = true
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+    updateSplitFromPointer(e.clientX)
+  }
+
+  function onSplitMove(e: PointerEvent) {
+    if (!draggingSplit) return
+    updateSplitFromPointer(e.clientX)
+  }
+
+  function onSplitUp(e: PointerEvent) {
+    if (!draggingSplit) return
+    draggingSplit = false
+    ;(e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId)
   }
 
   async function requestWakeLock() {
     if (!('wakeLock' in navigator) || wakeLock) return
     try {
-      wakeLock = await (navigator as any).wakeLock.request('screen')
-      wakeLock.addEventListener('release', () => {
-        wakeLock = null
-      })
-    } catch {
-      // ignore unsupported/blocked wake lock
-    }
-  }
-
-  async function releaseWakeLock() {
-    if (!wakeLock) return
-    try {
-      await wakeLock.release()
+      wakeLock = await navigator.wakeLock.request('screen')
+      wakeLock.addEventListener('release', () => (wakeLock = null))
     } catch {
       // ignore
-    }
-    wakeLock = null
-  }
-
-  function handleVisibilityChange() {
-    if (document.visibilityState === 'visible') {
-      void requestWakeLock()
-    }
-  }
-
-  function handleFullscreenChange() {
-    fullscreenActive = Boolean(document.fullscreenElement)
-  }
-
-  function handleViewfinderTap() {
-    if (preferFullscreen) {
-      void enterFullscreen()
-    }
-  }
-
-  function formatTimer(total: number) {
-    const minutes = Math.floor(total / 60)
-      .toString()
-      .padStart(2, '0')
-    const seconds = (total % 60).toString().padStart(2, '0')
-    return `${minutes}:${seconds}`
-  }
-
-  function availableShare() {
-    return Boolean(lastCapture && navigator.share)
-  }
-
-  async function runPrimaryAction() {
-    if (mode === 'photo') {
-      await capturePhoto()
-    } else {
-      await toggleRecording()
     }
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (bootState !== 'ready') return
-
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault()
+      stocksOpen = true
+      toolsOpen = false
+      window.setTimeout(() => searchEl?.focus(), 40)
+      return
+    }
+    if (event.key === 'Escape') {
+      if (reviewOpen) reviewOpen = false
+      else if (stocksOpen) stocksOpen = false
+      else if (toolsOpen) toolsOpen = false
+      return
+    }
+    if (bootState !== 'ready' || galleryOpen) return
     const target = event.target as HTMLElement | null
     if (target && ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(target.tagName)) return
 
     if (event.code === 'Space') {
       event.preventDefault()
-      void runPrimaryAction()
-      return
-    }
-
-    if (event.key.toLowerCase() === 'v') {
+      runPrimaryAction()
+    } else if (event.key.toLowerCase() === 'v') {
       event.preventDefault()
       mode = mode === 'photo' ? 'video' : 'photo'
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      cycleLut(1)
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      cycleLut(-1)
+    } else if (event.key === '\\') {
+      splitCompare = !splitCompare
+    } else if (event.key.toLowerCase() === 'm') {
+      quality.mirrorPreview = !quality.mirrorPreview
+    } else if (event.key.toLowerCase() === 'g') {
+      cycleGrid()
+    } else if (event.key.toLowerCase() === 'l') {
+      cycleFlash()
+    } else if (event.key.toLowerCase() === 'i') {
+      toolsOpen = !toolsOpen
+      if (toolsOpen) stocksOpen = false
+    } else if (event.key.toLowerCase() === 's') {
+      stocksOpen = !stocksOpen
+      if (stocksOpen) toolsOpen = false
+    } else if (event.key.toLowerCase() === 'f') {
+      void toggleFullscreen()
+    } else if (event.key.toLowerCase() === 'r') {
+      resetGrade()
+    } else if (event.key === '/') {
+      event.preventDefault()
+      stocksOpen = true
+      toolsOpen = false
+      window.setTimeout(() => searchEl?.focus(), 40)
     }
   }
 
-  async function retryCamera() {
-    await startCamera()
+  function formatTimer(total: number) {
+    return `${Math.floor(total / 60).toString().padStart(2, '0')}:${(total % 60).toString().padStart(2, '0')}`
   }
 
-  async function zoomIn() {
-    await applyZoom(zoomValue + zoomStep)
-  }
-
-  async function zoomOut() {
-    await applyZoom(zoomValue - zoomStep)
-  }
-
-  function handleFilterChange(filter: FilterType) {
-    activeFilter = filter
-    if (filterRenderer) {
-      filterRenderer.setFilter(filter)
-    }
-  }
+  $effect(() => {
+    if (mode === 'photo' && isRecording) recorder.stop()
+  })
 
   onMount(async () => {
-    privacyVisible = true
-    privacyTimeout = window.setTimeout(() => {
-      privacyVisible = false
-    }, 3000)
-
     loadSettings()
-    await startCamera()
+    const lutTask = loadLutCatalog()
+      .then((cat) => {
+        allLuts = cat.entries
+        lutCategories = cat.categories
+      })
+      .catch(() => setNote('LUT pack failed'))
+
+    await startCamera(true)
+    await lutTask
     fullscreenActive = Boolean(document.fullscreenElement)
   })
 
   onDestroy(() => {
+    stopThumbJob()
     clearRecordingTimers()
     window.clearTimeout(noteTimeout)
-    window.clearTimeout(privacyTimeout)
-
-    if (isRecording) recorder?.stop()
-    stopStream()
-    disposeCapture()
-    void releaseWakeLock()
-
-    if (filterRenderer) {
-      filterRenderer.destroy()
-      filterRenderer = null
-    }
-  })
-
-  $effect(() => {
-    if (mode === 'photo' && isRecording) {
-      void stopRecording()
-    }
-    if (bootState === 'ready' && stream) {
-      ;(async () => {
-        await tick()
-        await tick()
-        if (videoEl) {
-          await bindStreamToVideoElement()
-        }
-      })()
-    }
+    window.clearTimeout(barrelTimeout)
+    recorder.destroy()
+    destroyPipeline()
+    camera.stopAll()
+    if (wakeLock) void wakeLock.release()
   })
 </script>
 
 <svelte:window
   onkeydown={handleKeydown}
-  onvisibilitychange={handleVisibilityChange}
-  onfullscreenchange={handleFullscreenChange}
+  onvisibilitychange={() => { if (document.visibilityState === 'visible') void requestWakeLock() }}
+  onfullscreenchange={() => (fullscreenActive = Boolean(document.fullscreenElement))}
 />
 
 <main class="app">
   {#if bootState === 'ready'}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div bind:this={shellEl} class="camera-shell" onwheel={handleBarrelWheel}>
+      <video bind:this={videoEl} autoplay playsinline muted></video>
+      <canvas bind:this={canvasEl} class="filter-canvas" class:fit={fitFrame}></canvas>
+
+      <div class="bracket tl"></div>
+      <div class="bracket tr"></div>
+      <div class="bracket bl"></div>
+      <div class="bracket br"></div>
+
+      {#if gridMode !== 'off'}
+        <div class="grid-overlay" class:thirds={gridMode === 'thirds'} class:crosshair={gridMode === 'crosshair'}></div>
+      {/if}
+
+      <div class="shutter-flash" class:active={shutterFlash}></div>
+
+      {#if splitCompare}
+        <div class="split-tag left">Raw</div>
+        <div class="split-tag right" style:left={`${splitPos * 100}%`}>
+          {activeLutEntry ? activeLutEntry.name : 'Graded'}
+        </div>
+
+        <div
+          class="split-line"
+          style:left={`${splitPos * 100}%`}
+          role="slider"
+          tabindex="0"
+          aria-label="Compare divider"
+          aria-valuemin={5}
+          aria-valuemax={95}
+          aria-valuenow={Math.round(splitPos * 100)}
+          onpointerdown={onSplitDown}
+          onpointermove={onSplitMove}
+          onpointerup={onSplitUp}
+          onpointercancel={onSplitUp}
+        >
+          <div class="split-knob">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <polyline points="9 18 3 12 9 6" />
+              <polyline points="15 6 21 12 15 18" />
+            </svg>
+          </div>
+        </div>
+      {/if}
+    </div>
+
+    <!-- Top zone: quiet readout (left) + rare setup icons (right) -->
+    <header class="top-zone">
+      <div class="hud-readout">
+        <strong>{String(galleryCount).padStart(2, '0')}</strong>
+        <span class="hud-stock">{activeLutEntry ? activeLutEntry.name : 'Raw'}</span>
+        {#if isRecording}
+          <span class="rec-indicator">REC {formatTimer(recordingSeconds)}</span>
+        {:else if streamStats.height}
+          <span class="hud-fps">{streamStats.height}p {liveFps || streamStats.fps || ''}fps</span>
+        {/if}
+        {#if videoInputs.length > 1}
+          <button
+            class="icon-btn"
+            style="width:30px;height:30px;"
+            type="button"
+            onclick={switchCamera}
+            title="Switch camera"
+            aria-label="Switch camera"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M21 12a9 9 0 0 0-15.5-6.3L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 15.5 6.3L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+
+      <div class="top-icons" aria-label="Camera toggles">
+        <button
+          class="icon-btn"
+          class:flash-active={flashMode === 'white'}
+          class:flash-warm={flashMode === 'warm'}
+          type="button"
+          onclick={cycleFlash}
+          title="Screen flash: {flashMode} (L)"
+          aria-label="Screen flash"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn"
+          class:active={gridMode !== 'off'}
+          type="button"
+          onclick={cycleGrid}
+          title="Grid (G)"
+          aria-label="Grid"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="3" y="3" width="18" height="18" />
+            <path d="M9 3v18M15 3v18M3 9h18M3 15h18" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn"
+          class:active={splitCompare}
+          type="button"
+          onclick={() => (splitCompare = !splitCompare)}
+          title="Compare A/B (\\)"
+          aria-label="Compare"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="3" y="4" width="18" height="16" />
+            <line x1="12" y1="2" x2="12" y2="22" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn"
+          class:active={quality.mirrorPreview}
+          type="button"
+          onclick={() => (quality.mirrorPreview = !quality.mirrorPreview)}
+          title="Mirror (M)"
+          aria-label="Mirror"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M12 3v18M8 7l-5 5 5 5zM16 7l5 5-5 5z" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn hide-mobile"
+          class:active={fitFrame}
+          type="button"
+          onclick={() => (fitFrame = !fitFrame)}
+          title={fitFrame ? 'Fill viewport' : 'Fit full sensor'}
+          aria-label="Fit or fill"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="3" y="5" width="18" height="14" />
+            <path d="M7 9h10v6H7z" stroke-dasharray="2 2" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn hide-mobile"
+          class:active={fullscreenActive}
+          type="button"
+          onclick={toggleFullscreen}
+          title="Fullscreen (F)"
+          aria-label="Fullscreen"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            {#if fullscreenActive}
+              <path d="M9 3v6H3M21 9h-6V3M3 15h6v6M15 21v-6h6" />
+            {:else}
+              <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+            {/if}
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Desktop right-edge scroll-wheel lens barrel tick dial -->
     <div
-      class="camera-shell"
-      ontouchstart={handleTouchStart}
-      ontouchmove={handleTouchMove}
-      ontouchend={handleTouchEnd}
-      ontouchcancel={handleTouchEnd}
-      onclick={handleViewfinderTap}
+      class="barrel-wrap"
       role="button"
       tabindex="0"
-      aria-label="Tap for fullscreen"
+      aria-label="Cycle film stock (scroll or click)"
+      title="Scroll to cycle stocks · click to open library"
+      onwheel={(e) => { e.preventDefault(); e.stopPropagation(); cycleLut(e.deltaY > 0 ? 1 : -1) }}
+      onclick={() => { stocksOpen = !stocksOpen; if (stocksOpen) toolsOpen = false }}
+      onkeydown={(e) => { if (e.key === 'Enter') stocksOpen = !stocksOpen }}
     >
-      <video bind:this={videoEl} autoplay playsinline muted class:mirror={mirrorPreview}></video>
-      <canvas bind:this={canvasEl} class="filter-canvas" class:mirror={mirrorPreview}></canvas>
-      <div class="shutter-ring" class:active={shutterRingActive}></div>
+      <span class="barrel-label" class:loud={barrelLoud}>
+        {activeLutEntry ? activeLutEntry.name : 'Raw'}
+      </span>
+      <div class="barrel-ticks" aria-hidden="true">
+        {#each DIAL_TICKS as t}
+          <span class="tick" class:mid={Math.abs(t) === 3} class:center={t === 0}></span>
+        {/each}
+      </div>
     </div>
+
+    <!-- Bottom thumb zone: Captures + Stocks | Shutter | Mode + Tools -->
+    <footer class="bottom-zone">
+      <div class="b-group left">
+        <button
+          class="thumb-btn"
+          type="button"
+          disabled={!latestCapture}
+          onclick={() => { if (latestCapture) galleryOpen = true }}
+          aria-label="Open captures"
+          title="Captures"
+        >
+          {#if latestCapture?.type === 'photo'}
+            <img src={latestCapture.url} alt="Latest capture" />
+          {:else if latestCapture?.type === 'video'}
+            <video src={latestCapture.url} muted playsinline></video>
+          {:else}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="3" y="3" width="18" height="18" />
+              <circle cx="8.5" cy="8.5" r="1.5" />
+              <path d="m21 15-5-5L5 21" />
+            </svg>
+          {/if}
+          {#if galleryCount > 1}
+            <span class="thumb-count">{galleryCount}</span>
+          {/if}
+        </button>
+
+        <button
+          class="icon-btn bordered"
+          class:active={stocksOpen}
+          type="button"
+          onclick={() => { stocksOpen = !stocksOpen; if (stocksOpen) toolsOpen = false }}
+          title="Film stocks (S)"
+          aria-label="Film stocks"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="2" y="5" width="20" height="14" />
+            <path d="M7 5v14M17 5v14" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="b-group center">
+        <span class="shutter-wing" aria-hidden="true"></span>
+        <button
+          class="shutter-reticle"
+          class:video-mode={mode === 'video'}
+          class:recording={isRecording}
+          disabled={isCapturingBurst}
+          type="button"
+          onclick={runPrimaryAction}
+          aria-label={mode === 'photo' ? 'Capture photo' : isRecording ? 'Stop recording' : 'Start recording'}
+          title="Shutter (Space)"
+        >
+          <span class="shutter-dot"></span>
+        </button>
+        <span class="shutter-wing" aria-hidden="true"></span>
+      </div>
+
+      <div class="b-group right">
+        <button
+          class="icon-btn bordered"
+          class:active={mode === 'video'}
+          type="button"
+          onclick={() => (mode = mode === 'photo' ? 'video' : 'photo')}
+          title={mode === 'photo' ? 'Switch to video (V)' : 'Switch to photo (V)'}
+          aria-label="Toggle photo or video"
+        >
+          {#if mode === 'photo'}
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M23 19V7h-4l-2-3H7L5 7H1v12z" />
+              <circle cx="12" cy="13" r="4" />
+            </svg>
+          {:else}
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+              <polygon points="23 7 16 12 23 17 23 7" />
+              <rect x="1" y="5" width="15" height="14" />
+            </svg>
+          {/if}
+        </button>
+
+        <button
+          class="icon-btn bordered"
+          class:active={toolsOpen}
+          type="button"
+          onclick={() => { toolsOpen = !toolsOpen; if (toolsOpen) stocksOpen = false }}
+          title="Tools (I)"
+          aria-label="Tools"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="18" x2="20" y2="18" />
+          </svg>
+        </button>
+      </div>
+    </footer>
+
+    <!-- Film Stocks Drawer (closed by default) -->
+    <aside class="drawer stocks" class:closed={!stocksOpen} aria-label="Film stocks">
+      <div class="drawer-head">
+        <span class="drawer-title">Film stocks ({allLuts.length})</span>
+        <button class="drawer-close" type="button" onclick={() => (stocksOpen = false)} aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="drawer-cats">
+        {#each categoryTabs as cat}
+          <button
+            class="cat-btn"
+            class:active={selectedCategory === cat}
+            type="button"
+            onclick={() => (selectedCategory = cat)}
+          >
+            {cat === 'Curated' ? 'Curated' : (CATEGORY_LABELS[cat] ?? cat)}
+          </button>
+        {/each}
+      </div>
+
+      <div class="drawer-search">
+        <input
+          bind:this={searchEl}
+          type="search"
+          placeholder="Search stocks..."
+          bind:value={lutSearch}
+        />
+      </div>
+
+      <div class="drawer-body">
+        <FilterSelector
+          luts={visibleLuts}
+          activeLutId={grade.lutId}
+          favorites={favorites}
+          thumbUrls={thumbUrls}
+          onSelect={(id) => { grade.lutId = id; pingBarrel() }}
+          onToggleFavorite={toggleFavorite}
+        />
+      </div>
+
+      <div class="drawer-foot">
+        <button class="flat-btn" type="button" onclick={() => { grade.lutId = null; pingBarrel() }}>Raw</button>
+        <button class="flat-btn solid" type="button" onclick={() => fileInputEl?.click()}>Import .cube</button>
+        <input bind:this={fileInputEl} type="file" accept=".cube" onchange={handleCubeUpload} hidden />
+      </div>
+    </aside>
+
+    <!-- Tools Drawer (closed by default) -->
+    <aside class="drawer right" class:closed={!toolsOpen} aria-label="Tools">
+      <div class="drawer-head">
+        <span class="drawer-title">Tools</span>
+        <button class="drawer-close" type="button" onclick={() => (toolsOpen = false)} aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="drawer-tabs" role="tablist">
+        <button class="drawer-tab" class:active={toolsTab === 'film'} type="button" role="tab" onclick={() => (toolsTab = 'film')}>
+          Film
+        </button>
+        <button class="drawer-tab" class:active={toolsTab === 'quality'} type="button" role="tab" onclick={() => (toolsTab = 'quality')}>
+          Quality
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        {#if toolsTab === 'film'}
+          <div class="stock-meta-row">
+            <span class="stock-meta-name">{activeLutEntry?.name ?? 'Raw'}</span>
+            {#if activeLutEntry}
+              <button
+                class="star-btn"
+                class:active={favorites.includes(activeLutEntry.id)}
+                type="button"
+                onclick={() => toggleFavorite(activeLutEntry!.id)}
+                aria-label="Favorite stock"
+              >
+                {favorites.includes(activeLutEntry.id) ? '★' : '☆'}
+              </button>
+            {/if}
+          </div>
+
+          {#if activeLutEntry}
+            <RangeSlider
+              label="Intensity"
+              bind:value={grade.lutIntensity}
+              min={0}
+              max={1.5}
+              step={0.01}
+              formatValue={(v) => `${Math.round(v * 100)}%`}
+            />
+          {/if}
+
+          <RangeSlider label="Exposure" bind:value={grade.exposure} min={-2} max={2} step={0.05} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} EV`} />
+          <RangeSlider label="Contrast" bind:value={grade.contrast} min={-0.5} max={0.5} step={0.01} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`} />
+          <RangeSlider label="Shadows" bind:value={grade.shadows} min={-0.25} max={0.25} step={0.005} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 200)}`} />
+          <RangeSlider label="Highlights" bind:value={grade.highlights} min={-0.5} max={0.5} step={0.01} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`} />
+          <RangeSlider label="Saturation" bind:value={grade.saturation} min={-1} max={1} step={0.02} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`} />
+          <RangeSlider label="Warmth" bind:value={grade.temperature} min={-1} max={1} step={0.02} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`} />
+          <RangeSlider label="Tint" bind:value={grade.tint} min={-1} max={1} step={0.02} bipolar formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`} />
+
+          <div class="section-rule">Texture</div>
+          <RangeSlider label="Grain" bind:value={grade.grain} min={0} max={1} step={0.01} />
+          {#if grade.grain > 0.01}
+            <RangeSlider label="Grain size" bind:value={grade.grainSize} min={0.75} max={3.0} step={0.05} formatValue={(v) => `${v.toFixed(1)}px`} />
+          {/if}
+          <RangeSlider label="Halation" bind:value={grade.halation} min={0} max={1} step={0.01} />
+          <RangeSlider label="Vignette" bind:value={grade.vignette} min={0} max={1} step={0.01} />
+
+          <div class="ctrl-row">
+            <span>VHS FX</span>
+            <button class="flat-toggle" class:active={grade.vhsEffect} type="button" onclick={() => (grade.vhsEffect = !grade.vhsEffect)} aria-label="VHS FX"></button>
+          </div>
+        {:else}
+          <div class="ctrl-row">
+            <span>Resolution</span>
+            <select
+              class="flat-select"
+              value={selectedPresetIndex}
+              onchange={(e) => changeResolution(Number((e.target as HTMLSelectElement).value))}
+            >
+              {#each RESOLUTION_PRESETS as preset, idx}
+                <option value={idx}>{preset.label}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Flash</span>
+            <div class="seg-flat">
+              {#each ['off', 'white', 'warm'] as f}
+                <button class:active={flashMode === f} type="button" onclick={() => (flashMode = f as FlashMode)}>
+                  {f}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Format</span>
+            <div class="seg-flat">
+              {#each ['image/jpeg', 'image/png', 'image/webp'] as fmt}
+                <button class:active={quality.captureFormat === fmt} type="button" onclick={() => (quality.captureFormat = fmt as CaptureFormat)}>
+                  {fmt === 'image/jpeg' ? 'JPG' : fmt === 'image/png' ? 'PNG' : 'WEBP'}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Burst stack</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              {#if quality.burstEnabled}
+                <select class="flat-select" bind:value={quality.burstFrames}>
+                  {#each BURST_OPTIONS as f}
+                    <option value={f}>{f}f</option>
+                  {/each}
+                </select>
+              {/if}
+              <button class="flat-toggle" class:active={quality.burstEnabled} type="button" onclick={() => (quality.burstEnabled = !quality.burstEnabled)} aria-label="Burst stack"></button>
+            </div>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Microphone</span>
+            <button class="flat-toggle" class:active={audioEnabled} type="button" onclick={toggleAudio} aria-label="Microphone"></button>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Mirror saved</span>
+            <button class="flat-toggle" class:active={quality.mirrorCapture} type="button" onclick={() => (quality.mirrorCapture = !quality.mirrorCapture)} aria-label="Mirror saved"></button>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Shutter sound</span>
+            <button class="flat-toggle" class:active={soundEnabled} type="button" onclick={() => (soundEnabled = !soundEnabled)} aria-label="Shutter sound"></button>
+          </div>
+
+          <div class="ctrl-row">
+            <span>Video limit</span>
+            <select class="flat-select" bind:value={maxVideoSeconds}>
+              {#each VIDEO_LIMITS as s}
+                <option value={s}>{s}s</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="section-rule">GPU processing</div>
+          <RangeSlider label="Temporal denoise" bind:value={quality.denoise} min={0} max={1} step={0.01} />
+          <RangeSlider label="CAS sharpness" bind:value={quality.sharpness} min={0} max={1} step={0.01} />
+
+          {#if uvcCaps.exposureCompensation || uvcCaps.colorTemperature || uvcCaps.focusDistance || uvcCaps.brightness || uvcCaps.contrast || uvcCaps.sharpness || uvcCaps.zoom || uvcCaps.iso}
+            <div class="section-rule">Hardware sensor (UVC)</div>
+
+            {#if uvcCaps.exposureCompensation}
+              <RangeSlider
+                label="Exposure"
+                value={uvcCaps.exposureCompensation.value}
+                min={uvcCaps.exposureCompensation.min}
+                max={uvcCaps.exposureCompensation.max}
+                step={uvcCaps.exposureCompensation.step}
+                tag={uvcCaps.exposureMode ? (uvcCaps.exposureMode.value === 'continuous' ? 'auto' : 'man') : ''}
+                onTagClick={() => cycleModeCap('exposureMode', uvcCaps.exposureMode)}
+                formatValue={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`}
+                onChange={(v) => applyUvc('exposureCompensation', v)}
+              />
+            {/if}
+
+            {#if uvcCaps.colorTemperature}
+              <RangeSlider
+                label="White balance"
+                value={uvcCaps.colorTemperature.value}
+                min={uvcCaps.colorTemperature.min}
+                max={uvcCaps.colorTemperature.max}
+                step={uvcCaps.colorTemperature.step}
+                tag={uvcCaps.whiteBalanceMode ? (uvcCaps.whiteBalanceMode.value === 'continuous' ? 'auto' : 'man') : ''}
+                onTagClick={() => cycleModeCap('whiteBalanceMode', uvcCaps.whiteBalanceMode)}
+                formatValue={(v) => `${Math.round(v)}K`}
+                onChange={(v) => applyUvc('colorTemperature', v)}
+              />
+            {/if}
+
+            {#if uvcCaps.focusDistance}
+              <RangeSlider
+                label="Focus"
+                value={uvcCaps.focusDistance.value}
+                min={uvcCaps.focusDistance.min}
+                max={uvcCaps.focusDistance.max}
+                step={uvcCaps.focusDistance.step}
+                tag={uvcCaps.focusMode ? (uvcCaps.focusMode.value === 'continuous' ? 'auto' : 'man') : ''}
+                onTagClick={() => cycleModeCap('focusMode', uvcCaps.focusMode)}
+                formatValue={(v) => v.toFixed(2)}
+                onChange={(v) => applyUvc('focusDistance', v)}
+              />
+            {/if}
+
+            {#if uvcCaps.iso}
+              <RangeSlider label="ISO" value={uvcCaps.iso.value} min={uvcCaps.iso.min} max={uvcCaps.iso.max} step={uvcCaps.iso.step} formatValue={(v) => `${Math.round(v)}`} onChange={(v) => applyUvc('iso', v)} />
+            {/if}
+
+            {#if uvcCaps.brightness}
+              <RangeSlider label="Brightness" value={uvcCaps.brightness.value} min={uvcCaps.brightness.min} max={uvcCaps.brightness.max} step={uvcCaps.brightness.step} formatValue={(v) => `${Math.round(v)}`} onChange={(v) => applyUvc('brightness', v)} />
+            {/if}
+
+            {#if uvcCaps.contrast}
+              <RangeSlider label="Contrast" value={uvcCaps.contrast.value} min={uvcCaps.contrast.min} max={uvcCaps.contrast.max} step={uvcCaps.contrast.step} formatValue={(v) => `${Math.round(v)}`} onChange={(v) => applyUvc('contrast', v)} />
+            {/if}
+
+            {#if uvcCaps.sharpness}
+              <RangeSlider label="Sharpness" value={uvcCaps.sharpness.value} min={uvcCaps.sharpness.min} max={uvcCaps.sharpness.max} step={uvcCaps.sharpness.step} formatValue={(v) => `${Math.round(v)}`} onChange={(v) => applyUvc('sharpness', v)} />
+            {/if}
+
+            {#if uvcCaps.zoom}
+              <RangeSlider label="Zoom" value={uvcCaps.zoom.value} min={uvcCaps.zoom.min} max={uvcCaps.zoom.max} step={uvcCaps.zoom.step} formatValue={(v) => `${v.toFixed(1)}x`} onChange={(v) => applyUvc('zoom', v)} />
+            {/if}
+          {/if}
+        {/if}
+      </div>
+
+      <div class="drawer-foot">
+        {#if toolsTab === 'film'}
+          <button class="flat-btn" type="button" onclick={resetGrade}>Reset</button>
+          <button class="flat-btn solid" type="button" onclick={() => (toolsOpen = false)}>Done</button>
+        {:else}
+          <button class="flat-btn" type="button" onclick={autoAllUvc}>Auto sensor</button>
+          <button class="flat-btn solid" type="button" onclick={() => (toolsOpen = false)}>Done</button>
+        {/if}
+      </div>
+    </aside>
   {:else}
     <section class="fallback">
-      <div class="fallback-card">
-        {#if bootState === 'loading'}
-          <div class="loader-ring"></div>
-        {/if}
-        <p class="fallback-title">{bootState === 'loading' ? 'Initializing' : 'Camera unavailable'}</p>
-        <p class="fallback-text">{message}</p>
+      <div class="fallback-box">
+        <p class="fallback-title">{bootState === 'loading' ? 'Starting camera' : 'Camera unavailable'}</p>
+        <p class="fallback-msg">{message}</p>
         {#if bootState !== 'loading'}
-          <button class="review-btn" type="button" onclick={retryCamera}>Retry</button>
+          <button class="flat-btn solid" style="padding:0 20px;" type="button" onclick={() => startCamera(false)}>Retry</button>
         {/if}
       </div>
     </section>
   {/if}
 
-  {#if bootState === 'ready'}
-    <div class="status-text">
-      {mode === 'photo' ? 'PHOTO' : 'REC'}
-      {#if isRecording}
-        {formatTimer(recordingSeconds)}
-      {/if}
-    </div>
-
-    <button
-      class="settings-toggle"
-      class:active={settingsOpen}
-      type="button"
-      onclick={() => (settingsOpen = !settingsOpen)}
-      aria-label="Settings"
-      aria-expanded={settingsOpen}
-      title="Settings"
-    >
-      {settingsOpen ? '×' : '●'}
-    </button>
-
-    {#if isRecording}
-      <div class="record-progress">
-        <div
-          class="record-progress-fill"
-          style={`width: ${(recordingSeconds / maxVideoSeconds) * 100}%`}
-        ></div>
-      </div>
-    {/if}
-
-    <FilterSelector
-      filters={filterRenderer?.getAvailableFilters() ?? ['original', 'vhs', 'sepia', 'hicontrast', 'noise']}
-      activeFilter={activeFilter}
-      onFilterChange={handleFilterChange}
-    />
-
-    <div class="bottom-bar">
-      <div class="mode-selector">
-        <button
-          class="mode-btn"
-          class:active={mode === 'photo'}
-          type="button"
-          onclick={() => (mode = 'photo')}
-        >
-          Photo
-        </button>
-        <button
-          class="mode-btn"
-          class:active={mode === 'video'}
-          type="button"
-          onclick={() => (mode = 'video')}
-        >
-          Video
-        </button>
-      </div>
-
-      <div class="controls-row">
-        <button
-          class="thumb-preview"
-          type="button"
-          onclick={() => { if (lastCapture) { galleryOpen = true } }}
-          disabled={!lastCapture}
-          aria-label="Open gallery"
-        >
-          {#if lastCapture?.type === 'photo'}
-            <img src={lastCapture.url} alt="Last capture" loading="lazy" />
-          {:else if lastCapture?.type === 'video'}
-            <video src={lastCapture.url} muted playsinline></video>
-          {:else}
-            <span class="thumb-placeholder">IMG</span>
-          {/if}
-          {#if galleryCount > 1}
-            <span class="thumb-badge">{galleryCount}</span>
-          {/if}
-        </button>
-
-        <button
-          class="shutter-btn"
-          class:active={isRecording}
-          class:recording={isRecording}
-          type="button"
-          onclick={runPrimaryAction}
-          aria-label={mode === 'photo' ? 'Capture photo' : isRecording ? 'Stop recording' : 'Start recording'}
-        ></button>
-
-        <div class="zoom-controls">
-          {#if zoomSupported}
-            <button class="zoom-btn" type="button" onclick={zoomOut} aria-label="Zoom out">−</button>
-            <button class="zoom-btn" type="button" onclick={zoomIn} aria-label="Zoom in">+</button>
-          {:else}
-            <button class="zoom-btn" type="button" onclick={switchCamera} aria-label="Switch camera">↻</button>
-          {/if}
-        </div>
-      </div>
-    </div>
+  {#if note}
+    <div class="toast">{note}</div>
   {/if}
 
-  <section class="settings-sheet" class:open={settingsOpen} aria-label="Settings">
-    <div class="settings-header">
-      <span class="settings-title">Settings</span>
-      <button class="settings-close" type="button" onclick={() => (settingsOpen = false)}>×</button>
-    </div>
-
-    <div class="settings-group">
-      <div class="setting-row">
-        <span class="setting-label">Audio</span>
-        <button
-          class="toggle"
-          class:active={audioEnabled}
-          type="button"
-          onclick={toggleAudio}
-          aria-pressed={audioEnabled}
-          aria-label="Toggle audio"
-        ></button>
-      </div>
-
-      <div class="setting-row">
-        <span class="setting-label">Mirror</span>
-        <button
-          class="toggle"
-          class:active={mirrorPreview}
-          type="button"
-          onclick={() => (mirrorPreview = !mirrorPreview)}
-          aria-pressed={mirrorPreview}
-          aria-label="Toggle mirror"
-        ></button>
-      </div>
-
-      <div class="setting-row">
-        <span class="setting-label">Sound</span>
-        <button
-          class="toggle"
-          class:active={soundEnabled}
-          type="button"
-          onclick={() => (soundEnabled = !soundEnabled)}
-          aria-pressed={soundEnabled}
-          aria-label="Toggle sound"
-        ></button>
-      </div>
-
-      <div class="setting-row">
-        <span class="setting-label">Fullscreen</span>
-        <button
-          class="toggle"
-          class:active={preferFullscreen}
-          type="button"
-          onclick={() => (preferFullscreen = !preferFullscreen)}
-          aria-pressed={preferFullscreen}
-          aria-label="Toggle fullscreen"
-        ></button>
-      </div>
-
-      <div class="setting-row">
-        <span class="setting-label">Video Limit</span>
-        <select
-          class="select"
-          bind:value={maxVideoSeconds}
-        >
-          {#each VIDEO_LIMITS as value}
-            <option {value}>{value}s</option>
-          {/each}
-        </select>
-      </div>
-
-      {#if fullscreenActive}
-        <div class="setting-row">
-          <span class="setting-label">Fullscreen</span>
-          <button class="review-btn" type="button" onclick={exitFullscreen}>Exit</button>
-        </div>
-      {/if}
-
-      {#if videoInputs.length > 1}
-        <div class="setting-row">
-          <span class="setting-label">Switch Lens</span>
-          <button class="review-btn" type="button" onclick={switchCamera}>Switch</button>
-        </div>
-      {/if}
-    </div>
-  </section>
-
-  <div class="review-overlay" class:open={reviewOpen} role="dialog" aria-label="Capture review">
-    {#if lastCapture}
-      <div class="review-media">
-        {#if lastCapture.type === 'photo'}
-          <img src={lastCapture.url} alt="Captured preview" />
+  {#if reviewOpen && reviewItem}
+    <div class="review-overlay" role="dialog" aria-modal="true" aria-label="Capture review">
+      <div class="review-stage">
+        {#if reviewItem.type === 'photo'}
+          <img src={reviewItem.url} alt="Captured preview" />
         {:else}
           <!-- svelte-ignore a11y_media_has_caption -->
-          <video src={lastCapture.url} controls playsinline></video>
+          <video src={reviewItem.url} controls playsinline></video>
         {/if}
       </div>
-
-      <div class="review-actions">
-        <button class="review-btn" type="button" onclick={closeReview}>Retake</button>
-        <button class="review-btn primary" type="button" onclick={downloadCapture}>Download</button>
-        {#if availableShare()}
-          <button class="review-btn" type="button" onclick={shareCapture}>Share</button>
+      <div class="review-bar">
+        <button class="flat-btn" style="padding:0 18px;" type="button" onclick={() => (reviewOpen = false)}>Retake</button>
+        <button class="flat-btn solid" style="padding:0 20px;" type="button" onclick={() => downloadCapture(reviewItem)}>Download</button>
+        {#if typeof navigator.share === 'function'}
+          <button class="flat-btn" style="padding:0 18px;" type="button" onclick={() => shareCapture(reviewItem)}>Share</button>
         {/if}
       </div>
-    {/if}
-  </div>
-
-  {#if note}
-    <div class="note">{note}</div>
+    </div>
   {/if}
 
-  <div class="privacy-note" class:visible={privacyVisible}>
-    Local only · Space capture · V video
-  </div>
+  <GalleryView open={galleryOpen} onClose={() => (galleryOpen = false)} />
 
-  <GalleryView bind:open={galleryOpen} onClose={() => { galleryOpen = false }} onSelect={(_item: GalleryItem) => {}} />
+  <div
+    class="screen-flash"
+    class:active={flashScreenActive}
+    class:warm={flashMode === 'warm'}
+    aria-hidden="true"
+  ></div>
 </main>

@@ -1,84 +1,173 @@
 <script lang="ts">
-  import type { FilterType } from './filterRenderer'
+  import type { LutEntry } from './types'
 
-  export let filters: FilterType[] = []
-  export let activeFilter: FilterType = 'original'
-  export let onFilterChange: (filter: FilterType) => void = () => {}
-
-  const filterLabels: Record<FilterType, string> = {
-    original: 'Original',
-    vhs: 'VHS',
-    sepia: 'Sepia',
-    hicontrast: 'B&W',
-    noise: 'Grain',
-  }
+  let {
+    luts = [],
+    activeLutId = null,
+    favorites = [],
+    thumbUrls = {},
+    onSelect = () => {},
+    onToggleFavorite = () => {},
+  }: {
+    luts: LutEntry[]
+    activeLutId: string | null
+    favorites: string[]
+    thumbUrls: Record<string, string>
+    onSelect: (id: string | null) => void
+    onToggleFavorite: (id: string) => void
+  } = $props()
 </script>
 
-<div class="filter-strip" role="listbox" aria-label="Filter selection">
-  {#each filters as filter}
+<div class="stock-grid" role="listbox" aria-label="Film stock selection">
+  <button
+    class="stock-cell"
+    class:active={activeLutId === null}
+    type="button"
+    role="option"
+    aria-selected={activeLutId === null}
+    onclick={() => onSelect(null)}
+  >
+    <div class="stock-img">
+      {#if thumbUrls['__raw__']}
+        <img src={thumbUrls['__raw__']} alt="Raw" decoding="async" draggable="false" />
+      {:else}
+        <span class="stock-ph">raw</span>
+      {/if}
+    </div>
+    <span class="stock-name">Raw</span>
+  </button>
+
+  {#each luts as lut (lut.id)}
     <button
-      class="filter-item"
-      class:active={filter === activeFilter}
+      class="stock-cell"
+      class:active={lut.id === activeLutId}
       type="button"
       role="option"
-      aria-selected={filter === activeFilter}
-      onclick={() => onFilterChange(filter)}
+      aria-selected={lut.id === activeLutId}
+      onclick={() => onSelect(lut.id)}
+      ondblclick={() => onToggleFavorite(lut.id)}
+      title="{lut.name} — double-click to star"
     >
-      <span class="filter-label">{filterLabels[filter]}</span>
+      <div class="stock-img">
+        {#if thumbUrls[lut.id]}
+          <img src={thumbUrls[lut.id]} alt={lut.name} decoding="async" draggable="false" />
+        {:else if thumbUrls['__raw__']}
+          <img class="ungraded" src={thumbUrls['__raw__']} alt={lut.name} decoding="async" draggable="false" />
+        {:else}
+          <span class="stock-ph">lut</span>
+        {/if}
+        {#if favorites.includes(lut.id)}
+          <span class="star-mark" aria-hidden="true">★</span>
+        {/if}
+      </div>
+      <span class="stock-name">{lut.name}</span>
     </button>
   {/each}
 </div>
 
 <style>
-  .filter-strip {
-    position: absolute;
-    bottom: max(140px, calc(env(safe-area-inset-bottom) + 140px));
-    left: 0;
-    right: 0;
-    z-index: 10;
+  .stock-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding-bottom: 12px;
+  }
+
+  .stock-cell {
     display: flex;
-    gap: 8px;
-    padding: 0 16px;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .filter-strip::-webkit-scrollbar {
-    display: none;
-  }
-
-  .filter-item {
-    flex-shrink: 0;
-    padding: 8px 16px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.03);
-    color: rgba(255, 255, 255, 0.5);
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.6rem;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    border-radius: 999px;
+    flex-direction: column;
+    gap: 5px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    text-align: left;
     cursor: pointer;
-    transition: all 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    min-width: 0;
+    content-visibility: auto;
+    contain-intrinsic-size: 96px;
   }
 
-  .filter-item:active {
-    transform: scale(0.94);
+  .stock-cell:hover .stock-img {
+    border-color: var(--ink-2);
   }
 
-  .filter-item:hover {
-    border-color: rgba(255, 255, 255, 0.28);
-    color: rgba(255, 255, 255, 0.8);
+  .stock-cell.active .stock-img {
+    border-color: var(--ink);
   }
 
-  .filter-item.active {
-    background: rgba(255, 255, 255, 0.95);
-    color: #000;
-    border-color: rgba(255, 255, 255, 0.95);
+  .stock-cell.active .stock-name {
+    color: var(--ink);
+    font-weight: 500;
   }
 
-  .filter-label {
+  .stock-img {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: var(--surface-2);
+    border: 1px solid var(--rule);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color 140ms var(--ease-out);
+  }
+
+  .stock-img img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    pointer-events: none;
+  }
+
+  .stock-img img.ungraded {
+    opacity: 0.36;
+    filter: grayscale(0.5);
+  }
+
+  .stock-ph {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  .star-mark {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    font-size: 10px;
+    color: var(--ink);
+    background: var(--surface-scrim);
+    padding: 0 3px;
+  }
+
+  .stock-name {
+    font-size: 11px;
+    color: var(--muted);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Mobile bottom sheet: compact horizontal film strip so live face stays visible above! */
+  @media (max-width: 640px) {
+    .stock-grid {
+      display: flex;
+      flex-direction: row;
+      gap: 10px;
+      overflow-x: auto;
+      padding: 4px 0 8px;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+    }
+    .stock-grid::-webkit-scrollbar {
+      display: none;
+    }
+    .stock-cell {
+      flex: 0 0 112px;
+      content-visibility: visible;
+    }
   }
 </style>
