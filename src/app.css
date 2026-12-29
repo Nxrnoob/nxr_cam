@@ -49,6 +49,7 @@ body,
   color: var(--ink);
   font-family: var(--font-display);
   -webkit-font-smoothing: antialiased;
+  touch-action: pan-x pan-y;
 }
 
 button,
@@ -76,6 +77,7 @@ select {
   position: absolute;
   inset: 0;
   background: var(--ground);
+  touch-action: none;
 }
 
 .camera-shell video {
@@ -674,8 +676,40 @@ select {
   background: var(--ink);
 }
 
+.zoom-strip {
+  position: absolute;
+  left: 50%;
+  bottom: max(100px, calc(env(safe-area-inset-bottom) + 96px));
+  transform: translateX(-50%);
+  z-index: 12;
+  display: flex;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-scrim);
+}
+.zoom-chip {
+  height: 28px;
+  min-width: 40px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.zoom-chip:hover {
+  color: var(--ink);
+}
+.zoom-chip.active {
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 500;
+}
+
 .seg-flat {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   border: 1px solid var(--rule-strong);
 }
 .seg-flat button {
@@ -879,6 +913,15 @@ select {
   .thumb-btn {
     width: 44px;
     height: 44px;
+  }
+
+  .zoom-strip {
+    bottom: max(96px, calc(env(safe-area-inset-bottom) + 96px));
+  }
+  .zoom-chip {
+    height: 32px;
+    min-width: 44px;
+    font-size: 11px;
   }
 
   /* Bottom sheets keep top ~50% of screen live so you see your face while tweaking! */

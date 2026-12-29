@@ -39,6 +39,16 @@
   const VIDEO_LIMITS = [15, 30, 60]
   const BURST_OPTIONS = [4, 6, 8, 12]
   const DIAL_TICKS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5]
+  const STAMP_OPTIONS: Array<[StampMode, string]> = [
+    ['off', 'Off'],
+    ['date', 'Date'],
+    ['datetime', 'Date+'],
+    ['timecode', 'TC'],
+    ['camcorder', 'DV'],
+    ['vhs', 'VHS'],
+    ['filmframe', '35mm'],
+    ['cine', 'Cine'],
+  ]
 
   let mode: Mode = $state('photo')
   let facing: Facing = $state('user')
@@ -58,6 +68,11 @@
   let splitCompare = $state(false)
   let splitPos = $state(0.5)
   let draggingSplit = $state(false)
+
+  // Unified zoom (hardware zoom on phones incl. 0.5x ultrawide when supported, digital fallback >= 1x)
+  let zoomValue = $state(1)
+  let pinchStartDist = 0
+  let pinchStartZoom = 1
 
   // Both drawers CLOSED by default for a pure unobstructed viewfinder
   let toolsOpen = $state(false)
@@ -180,8 +195,8 @@
       if (typeof p.audioEnabled === 'boolean') audioEnabled = p.audioEnabled
       if (typeof p.soundEnabled === 'boolean') soundEnabled = p.soundEnabled
       if (typeof p.fitFrame === 'boolean') fitFrame = p.fitFrame
-      if (p.stampMode === 'off' || p.stampMode === 'date' || p.stampMode === 'timecode' || p.stampMode === 'camcorder') {
-        stampMode = p.stampMode
+      if (STAMP_OPTIONS.some(([v]) => v === p.stampMode)) {
+        stampMode = p.stampMode as StampMode
       }
       if (p.flashMode === 'off' || p.flashMode === 'white' || p.flashMode === 'warm') flashMode = p.flashMode
       if (VIDEO_LIMITS.includes(p.maxVideoSeconds)) maxVideoSeconds = p.maxVideoSeconds
@@ -248,6 +263,67 @@
     p.setLut(lut)
   })
 
+  const zoomMin = $derived(uvcCaps.zoom ? uvcCaps.zoom.min : 1)
+  const zoomMax = $derived(uvcCaps.zoom ? uvcCaps.zoom.max : 4)
+  const zoomPresets = $derived.by(() => {
+    const list: number[] = []
+    if (zoomMin < 0.95) list.push(Number(Math.max(0.5, zoomMin).toFixed(1)))
+    list.push(1)
+    if (zoomMax >= 2) list.push(2)
+    return list
+  })
+
+  let zoomInFlight = false
+  let pendingHardwareZoom: number | null = null
+
+  async function flushHardwareZoom() {
+    if (zoomInFlight || pendingHardwareZoom === null) return
+    zoomInFlight = true
+    try {
+      while (pendingHardwareZoom !== null) {
+        const target = pendingHardwareZoom
+        pendingHardwareZoom = null
+        await camera.applyUvcControl('zoom', target)
+      }
+    } finally {
+      zoomInFlight = false
+    }
+  }
+
+  async function setZoom(nextRaw: number) {
+    const clamped = Math.max(zoomMin, Math.min(zoomMax, Number(nextRaw.toFixed(2))))
+    zoomValue = clamped
+    if (uvcCaps.zoom) {
+      pendingHardwareZoom = clamped
+      pipeline?.setDigitalZoom(1)
+      void flushHardwareZoom()
+    } else {
+      pipeline?.setDigitalZoom(Math.max(1, clamped))
+    }
+  }
+
+  function touchDist(a: Touch, b: Touch): number {
+    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
+  }
+
+  function handleTouchStart(e: TouchEvent) {
+    if (e.touches.length !== 2) return
+    e.preventDefault()
+    pinchStartDist = touchDist(e.touches[0], e.touches[1])
+    pinchStartZoom = zoomValue
+  }
+
+  function handleTouchMove(e: TouchEvent) {
+    if (e.touches.length !== 2 || pinchStartDist <= 0) return
+    e.preventDefault()
+    const scale = touchDist(e.touches[0], e.touches[1]) / pinchStartDist
+    void setZoom(pinchStartZoom * scale)
+  }
+
+  function handleTouchEnd(e: TouchEvent) {
+    if (e.touches.length < 2) pinchStartDist = 0
+  }
+
   function syncStamp() {
     const p = pipeline
     if (!p) return
@@ -257,6 +333,7 @@
       height: streamStats.height || 720,
       isRecording,
       recordingSeconds,
+      frameCount: galleryCount,
       stockName: activeLutEntry?.name,
     })
     if (changed) {
@@ -268,6 +345,8 @@
     void stampMode
     void isRecording
     void recordingSeconds
+    void galleryCount
+    void activeLutEntry
     void streamStats.width
     void streamStats.height
     void pipeline
@@ -353,6 +432,7 @@
     if (webglSupported) {
       pipeline.setSplitCompare(splitCompare, splitPos)
       pipeline.setLut(activeLutEntry)
+      pipeline.setDigitalZoom(uvcCaps.zoom ? 1 : zoomValue)
       pipeline.startRenderLoop(videoEl)
       syncStamp()
     }
@@ -381,6 +461,7 @@
       streamStats = camera.getStreamStats()
       if (streamStats.deviceId) currentDeviceId = streamStats.deviceId
       uvcCaps = camera.getCapabilities()
+      zoomValue = uvcCaps.zoom?.value ?? 1
 
       if (audioEnabled) {
         try {
@@ -876,7 +957,17 @@
 
 <main class="app">
   {#if bootState === 'ready'}
-    <div bind:this={shellEl} class="camera-shell" onwheel={handleBarrelWheel}>
+    <div
+      bind:this={shellEl}
+      class="camera-shell"
+      role="application"
+      aria-label="Camera viewfinder"
+      onwheel={handleBarrelWheel}
+      ontouchstart={handleTouchStart}
+      ontouchmove={handleTouchMove}
+      ontouchend={handleTouchEnd}
+      ontouchcancel={handleTouchEnd}
+    >
       <video bind:this={videoEl} autoplay playsinline muted></video>
       <canvas bind:this={canvasEl} class="filter-canvas" class:fit={fitFrame}></canvas>
 
@@ -1062,6 +1153,22 @@
         {/each}
       </div>
     </div>
+
+    <!-- Quick zoom presets (0.5x ultrawide when supported / 1x / 2x) -->
+    {#if !stocksOpen && !toolsOpen}
+      <div class="zoom-strip" role="group" aria-label="Zoom presets">
+        {#each zoomPresets as z}
+          <button
+            class="zoom-chip"
+            class:active={Math.abs(zoomValue - z) < 0.15}
+            type="button"
+            onclick={() => setZoom(z)}
+          >
+            {z === Math.round(z) ? `${z}x` : `${z.toFixed(1)}x`}
+          </button>
+        {/each}
+      </div>
+    {/if}
 
     <!-- Bottom thumb zone: Captures + Stocks | Shutter | Mode + Tools -->
     <footer class="bottom-zone">
@@ -1284,15 +1391,12 @@
           </div>
 
           <div class="section-rule">Watermark</div>
-          <div class="ctrl-row">
-            <span>Burn-in</span>
-            <div class="seg-flat">
-              {#each [['off', 'Off'], ['date', 'Date'], ['timecode', 'TC'], ['camcorder', 'DV']] as [val, lbl]}
-                <button class:active={stampMode === val} type="button" onclick={() => (stampMode = val as StampMode)}>
-                  {lbl}
-                </button>
-              {/each}
-            </div>
+          <div class="seg-flat">
+            {#each STAMP_OPTIONS as [val, lbl]}
+              <button class:active={stampMode === val} type="button" onclick={() => (stampMode = val)}>
+                {lbl}
+              </button>
+            {/each}
           </div>
         {:else}
           <div class="ctrl-row">

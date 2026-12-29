@@ -175,6 +175,7 @@ uniform float u_lutIntensity;
 uniform vec2 u_resolution;
 uniform float u_time;
 uniform int u_mirror;
+uniform float u_zoom; // >= 1.0 digital zoom fallback when lens has no hardware zoom
 
 uniform int u_splitEnabled;
 uniform float u_splitPos;
@@ -269,12 +270,14 @@ void main() {
     }
     if (v_uv.x < u_splitPos) {
       vec2 rawUv = u_mirror == 1 ? vec2(1.0 - v_uv.x, v_uv.y) : v_uv;
-      fragColor = vec4(texture(u_raw, rawUv).rgb, 1.0);
+      rawUv = (rawUv - 0.5) / max(u_zoom, 1.0) + 0.5;
+      fragColor = vec4(texture(u_raw, clamp(rawUv, 0.0, 1.0)).rgb, 1.0);
       return;
     }
   }
 
   vec2 uv = u_mirror == 1 ? vec2(1.0 - v_uv.x, v_uv.y) : v_uv;
+  uv = clamp((uv - 0.5) / max(u_zoom, 1.0) + 0.5, 0.0, 1.0);
   vec3 color = texture(u_image, uv).rgb;
 
   // Optional retro VHS FX (resolution-independent pixel coordinates)
@@ -420,6 +423,7 @@ export class WebGLPipeline {
   private lutTex: WebGLTexture | null = null
   private stampTex: WebGLTexture | null = null
   private stampEnabled = false
+  private digitalZoom = 1
   private activeLutSize = 2
   private hasActiveLut = false
 
@@ -529,7 +533,7 @@ export class WebGLPipeline {
     this.gradeProg = this.createProgram(GRADE_FRAG_SRC, [
       'u_image', 'u_raw', 'u_lut', 'u_stamp', 'u_useLut', 'u_stampEnabled',
       'u_lutSize', 'u_lutIntensity',
-      'u_resolution', 'u_time', 'u_mirror', 'u_splitEnabled', 'u_splitPos',
+      'u_resolution', 'u_time', 'u_mirror', 'u_zoom', 'u_splitEnabled', 'u_splitPos',
       'u_exposure', 'u_contrast', 'u_shadows', 'u_highlights', 'u_saturation',
       'u_temperature', 'u_tint', 'u_grain', 'u_grainSize', 'u_halation',
       'u_vignette', 'u_vhsEffect',
@@ -710,6 +714,13 @@ export class WebGLPipeline {
     }
   }
 
+  setDigitalZoom(zoom: number) {
+    this.digitalZoom = Math.max(1, Math.min(4, zoom))
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false)
+    }
+  }
+
   setSplitCompare(enabled: boolean, pos = 0.5) {
     this.splitEnabled = enabled
     this.splitPos = Math.max(0.02, Math.min(0.98, pos))
@@ -834,6 +845,7 @@ export class WebGLPipeline {
     gl.uniform2f(this.gradeProg.uniforms.get('u_resolution')!, w, h)
     gl.uniform1f(this.gradeProg.uniforms.get('u_time')!, (performance.now() - this.startTime) / 1000)
     gl.uniform1i(this.gradeProg.uniforms.get('u_mirror')!, mirror ? 1 : 0)
+    gl.uniform1f(this.gradeProg.uniforms.get('u_zoom')!, this.digitalZoom)
     gl.uniform1i(this.gradeProg.uniforms.get('u_splitEnabled')!, allowSplit && this.splitEnabled ? 1 : 0)
     gl.uniform1f(this.gradeProg.uniforms.get('u_splitPos')!, this.splitPos)
 

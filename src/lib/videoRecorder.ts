@@ -1,12 +1,22 @@
-export function pickVideoMime(): string {
-  const options = [
-    'video/webm;codecs=vp9,opus',
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/mp4;codecs=h264,aac',
-    'video/mp4',
-    'video/webm;codecs=vp8,opus',
-    'video/webm',
-  ]
+export function pickVideoMime(hasAudio: boolean): string {
+  const options = hasAudio
+    ? [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4;codecs=h264,aac',
+        'video/mp4',
+        'video/webm',
+      ]
+    : [
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/mp4;codecs=avc1.42E01E',
+        'video/mp4;codecs=h264',
+        'video/mp4',
+        'video/webm',
+      ]
+
   for (const candidate of options) {
     if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(candidate)) {
       return candidate
@@ -35,6 +45,9 @@ export class VideoRecorderController {
   private chunks: Blob[] = []
   private mimeType = ''
   private active = false
+  private finalized = false
+  private stopWatchdog: number | undefined
+  private onStopCallback: ((result: VideoRecorderResult | null) => void) | null = null
 
   isRecording(): boolean {
     return this.active
@@ -42,6 +55,31 @@ export class VideoRecorderController {
 
   getMimeType(): string {
     return this.mimeType
+  }
+
+  private finalize() {
+    if (this.finalized) return
+    this.finalized = true
+    window.clearTimeout(this.stopWatchdog)
+    this.stopWatchdog = undefined
+
+    const cb = this.onStopCallback
+    this.onStopCallback = null
+
+    const recordedMime = this.recorder?.mimeType || this.mimeType || 'video/webm'
+    const collected = this.chunks
+    this.chunks = []
+    this.active = false
+    this.recorder = null
+    this.cleanupStream()
+
+    if (collected.length === 0) {
+      cb?.(null)
+      return
+    }
+
+    const blob = new Blob(collected, { type: recordedMime })
+    cb?.({ blob, mime: recordedMime })
   }
 
   start(options: {
@@ -54,62 +92,90 @@ export class VideoRecorderController {
   }): boolean {
     if (this.active) return false
 
-    const mime = pickVideoMime()
+    const liveAudio =
+      options.audioTrack && options.audioTrack.readyState === 'live' ? options.audioTrack : null
+    const mime = pickVideoMime(Boolean(liveAudio))
     if (!mime) return false
+
     this.mimeType = mime
     this.chunks = []
+    this.finalized = false
+    this.onStopCallback = options.onStop
 
     const safeFps = Math.max(24, Math.min(60, Math.round(options.fps || 30)))
     const captured = options.canvas.captureStream(safeFps)
     this.canvasStream = captured
 
     const tracks: MediaStreamTrack[] = [...captured.getVideoTracks()]
-    if (options.audioTrack && options.audioTrack.readyState === 'live') {
-      tracks.push(options.audioTrack)
-    }
+    if (liveAudio) tracks.push(liveAudio)
     const combined = new MediaStream(tracks)
 
-    const recorder = new MediaRecorder(combined, {
-      mimeType: mime,
-      videoBitsPerSecond: estimateVideoBitrate(options.width, options.height, safeFps),
-    })
+    let recorder: MediaRecorder
+    try {
+      recorder = new MediaRecorder(combined, {
+        mimeType: mime,
+        videoBitsPerSecond: estimateVideoBitrate(options.width, options.height, safeFps),
+      })
+    } catch {
+      // Fallback with zero explicit options if browser rejects bitrate/codec combo
+      try {
+        recorder = new MediaRecorder(combined)
+        this.mimeType = recorder.mimeType || mime
+      } catch {
+        this.cleanupStream()
+        this.onStopCallback = null
+        return false
+      }
+    }
 
     recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) this.chunks.push(event.data)
+      if (event.data && event.data.size > 0) this.chunks.push(event.data)
+    }
+
+    recorder.onerror = () => {
+      this.finalize()
     }
 
     recorder.onstop = () => {
-      const wasActive = this.active
-      this.active = false
-      this.cleanupStream()
-
-      if (!wasActive || this.chunks.length === 0) {
-        this.chunks = []
-        options.onStop(null)
-        return
-      }
-
-      const finalMime = recorder.mimeType || this.mimeType || 'video/webm'
-      const blob = new Blob(this.chunks, { type: finalMime })
-      this.chunks = []
-      this.recorder = null
-      options.onStop({ blob, mime: finalMime })
+      this.finalize()
     }
 
     this.recorder = recorder
     this.active = true
-    recorder.start(250)
+    try {
+      recorder.start(250)
+    } catch {
+      this.finalize()
+      return false
+    }
     return true
   }
 
   stop() {
-    if (!this.recorder || !this.active) {
-      this.cleanupStream()
-      this.active = false
+    if (!this.active && !this.recorder) return
+
+    const rec = this.recorder
+    if (!rec || rec.state === 'inactive') {
+      this.finalize()
       return
     }
-    if (this.recorder.state !== 'inactive') {
-      this.recorder.stop()
+
+    // Watchdog guarantees mobile browsers can never get stuck in REC state
+    window.clearTimeout(this.stopWatchdog)
+    this.stopWatchdog = window.setTimeout(() => {
+      this.finalize()
+    }, 1500)
+
+    try {
+      rec.requestData()
+    } catch {
+      // ignore if unsupported in current state
+    }
+
+    try {
+      rec.stop()
+    } catch {
+      this.finalize()
     }
   }
 
@@ -122,10 +188,18 @@ export class VideoRecorderController {
   }
 
   destroy() {
+    this.onStopCallback = null
+    window.clearTimeout(this.stopWatchdog)
+    this.stopWatchdog = undefined
     if (this.recorder && this.recorder.state !== 'inactive') {
-      this.active = false
-      this.recorder.stop()
+      try {
+        this.recorder.stop()
+      } catch {
+        // ignore
+      }
     }
+    this.active = false
+    this.finalized = true
     this.cleanupStream()
     this.chunks = []
     this.recorder = null
