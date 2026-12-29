@@ -53,11 +53,57 @@ export class StampRenderer {
     return `${hh}:${mm}:${ss}`
   }
 
-  private formatTimecode(totalSec: number): string {
-    const h = Math.floor(totalSec / 3600).toString().padStart(2, '0')
-    const m = Math.floor((totalSec % 3600) / 60).toString().padStart(2, '0')
-    const s = Math.floor(totalSec % 60).toString().padStart(2, '0')
-    return `${h}:${m}:${s}`
+  private formatTimecode(totalSec: number, fps = 30, includeFrames = false): string {
+    const safeSec = Math.max(0, totalSec)
+    const safeFps = Math.max(1, Math.round(fps || 30))
+    const h = Math.floor(safeSec / 3600).toString().padStart(2, '0')
+    const m = Math.floor((safeSec % 3600) / 60).toString().padStart(2, '0')
+    const s = Math.floor(safeSec % 60).toString().padStart(2, '0')
+    if (!includeFrames) return `${h}:${m}:${s}`
+    const f = Math.floor(((safeSec % 1) * safeFps) % safeFps).toString().padStart(2, '0')
+    return `${h}:${m}:${s}:${f}`
+  }
+
+  private drawQuartzText(
+    ctx: CanvasRenderingContext2D,
+    text: string,
+    x: number,
+    y: number,
+    fontSize: number,
+    isBw: boolean
+  ) {
+    ctx.font = `500 ${fontSize}px "IBM Plex Mono", monospace`
+    ctx.textBaseline = 'bottom'
+    ctx.textAlign = 'right'
+
+    if (isBw) {
+      // Exposed monochrome negative imprint: soft paper-white halo + crisp core
+      ctx.shadowColor = 'rgba(255, 255, 255, 0.55)'
+      ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.34))
+      ctx.fillStyle = 'rgba(242, 240, 234, 0.90)'
+      ctx.fillText(text, x, y)
+
+      ctx.shadowBlur = Math.max(1, Math.round(fontSize * 0.08))
+      ctx.shadowColor = 'rgba(255, 255, 255, 0.72)'
+      ctx.fillStyle = '#faf8f3'
+      ctx.fillText(text, x, y)
+      return
+    }
+
+    // Authentic ~600nm quartz LED date-back imprint: deep red outer halo + amber-red core
+    ctx.shadowColor = 'rgba(217, 38, 0, 0.88)'
+    ctx.shadowBlur = Math.max(3, Math.round(fontSize * 0.42))
+    ctx.fillStyle = '#d92600'
+    ctx.fillText(text, x, y)
+
+    ctx.shadowColor = 'rgba(255, 92, 24, 0.82)'
+    ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.16))
+    ctx.fillStyle = '#ff5c18'
+    ctx.fillText(text, x, y)
+
+    ctx.shadowBlur = 0
+    ctx.fillStyle = 'rgba(255, 196, 138, 0.72)'
+    ctx.fillText(text, x, y)
   }
 
   render(options: {
@@ -68,6 +114,8 @@ export class StampRenderer {
     recordingSeconds: number
     frameCount?: number
     stockName?: string
+    fps?: number
+    isBw?: boolean
   }): boolean {
     if (options.mode === 'off') {
       if (this.lastKey === 'off') return false
@@ -76,17 +124,25 @@ export class StampRenderer {
       return true
     }
 
-    const targetW = Math.min(1280, Math.max(640, options.width || 1280))
-    const targetH = Math.round(targetW * ((options.height || 720) / (options.width || 1280)))
+    const srcW = Math.max(1, Math.round(options.width || 1280))
+    const srcH = Math.max(1, Math.round(options.height || 720))
+    // Cap dynamically at 4K (3840px) so stamps stay razor-sharp at native output resolution
+    const scale = srcW > 3840 ? 3840 / srcW : 1
+    const targetW = Math.max(320, Math.round(srcW * scale))
+    const targetH = Math.max(180, Math.round(srcH * scale))
     this.resize(targetW, targetH)
 
     const now = new Date()
+    const safeFps = Math.max(1, Math.round(options.fps || 30))
+    const isBw = Boolean(options.isBw)
     const dateStr = this.formatDate(now)
     const clockStr = this.formatClock(now)
-    const tcStr = this.formatTimecode(options.recordingSeconds)
-    const stock = (options.stockName || 'NXR 400').toUpperCase()
+    const tcStr = this.formatTimecode(options.recordingSeconds, safeFps, false)
+    const tcFramesStr = this.formatTimecode(options.recordingSeconds, safeFps, true)
+    const rawStock = (options.stockName || '').trim()
+    const stock = (rawStock || 'DIGITAL RAW').toUpperCase()
     const frameNo = String((options.frameCount ?? 0) + 1).padStart(2, '0')
-    const key = `${options.mode}|${options.isRecording ? 1 : 0}|${options.recordingSeconds}|${dateStr}|${clockStr}|${stock}|${frameNo}|${targetW}x${targetH}`
+    const key = `${options.mode}|${options.isRecording ? 1 : 0}|${tcFramesStr}|${safeFps}|${isBw ? 1 : 0}|${dateStr}|${clockStr}|${stock}|${frameNo}|${targetW}x${targetH}`
     if (key === this.lastKey) return false
     this.lastKey = key
 
@@ -97,56 +153,37 @@ export class StampRenderer {
     const h = this.canvas.height
     ctx.clearRect(0, 0, w, h)
 
-    const padX = Math.round(w * 0.048)
-    const padY = Math.round(h * 0.135)
-    const baseFont = Math.round(Math.max(18, Math.min(34, h * 0.042)))
+    // Aspect-safe margins so portrait captures aren't lifted 13.5% across the subject
+    const minDim = Math.min(w, h)
+    const padX = Math.round(minDim * 0.056)
+    const padY = Math.round(minDim * 0.050)
+    const baseFont = Math.round(Math.max(14, minDim * 0.040))
 
     if (options.mode === 'date') {
-      // Classic 90s Contax T2 / Yashica quartz amber LED date imprint
-      ctx.font = `500 ${baseFont}px "IBM Plex Mono", monospace`
-      ctx.textBaseline = 'bottom'
-      ctx.textAlign = 'right'
-      ctx.shadowColor = 'rgba(255, 100, 15, 0.85)'
-      ctx.shadowBlur = Math.round(baseFont * 0.36)
-      ctx.fillStyle = '#ff9c42'
-      ctx.fillText(dateStr, w - padX, h - padY)
-
-      ctx.shadowBlur = 2
-      ctx.shadowColor = 'rgba(255, 224, 170, 0.7)'
-      ctx.fillStyle = '#ffd29d'
-      ctx.fillText(dateStr, w - padX, h - padY)
+      this.drawQuartzText(ctx, dateStr, w - padX, h - padY, baseFont, isBw)
       return true
     }
 
     if (options.mode === 'datetime') {
-      // Olympus Stylus / Konica Big Mini quartz date + HH:MM
       const sz = Math.round(baseFont * 0.88)
       const txt = `${dateStr}  ${clockStr.slice(0, 5)}`
-      ctx.font = `500 ${sz}px "IBM Plex Mono", monospace`
-      ctx.textBaseline = 'bottom'
-      ctx.textAlign = 'right'
-      ctx.shadowColor = 'rgba(255, 95, 10, 0.88)'
-      ctx.shadowBlur = Math.round(sz * 0.34)
-      ctx.fillStyle = '#ff9236'
-      ctx.fillText(txt, w - padX, h - padY)
-
-      ctx.shadowBlur = 2
-      ctx.shadowColor = 'rgba(255, 224, 170, 0.65)'
-      ctx.fillStyle = '#ffd098'
-      ctx.fillText(txt, w - padX, h - padY)
+      this.drawQuartzText(ctx, txt, w - padX, h - padY, sz, isBw)
       return true
     }
 
     if (options.mode === 'timecode') {
-      // Cinema viewfinder timecode stamp
-      const sz = Math.round(baseFont * 0.78)
+      // Cinema viewfinder timecode stamp with :FF frame counter & fps tag
+      const sz = Math.round(baseFont * 0.72)
       ctx.font = `500 ${sz}px "IBM Plex Mono", monospace`
       ctx.shadowColor = 'rgba(0, 0, 0, 0.78)'
-      ctx.shadowBlur = 6
+      ctx.shadowBlur = Math.max(4, Math.round(sz * 0.25))
       ctx.textBaseline = 'bottom'
       ctx.textAlign = 'right'
       ctx.fillStyle = 'rgba(244, 243, 239, 0.92)'
-      ctx.fillText(options.isRecording ? `TC ${tcStr}` : `${dateStr}  ${clockStr}`, w - padX, h - padY)
+      const rightLabel = options.isRecording
+        ? `TC ${tcFramesStr}  ${safeFps}P`
+        : `${dateStr}  ${clockStr}  ${safeFps}P`
+      ctx.fillText(rightLabel, w - padX, h - padY)
 
       if (options.isRecording) {
         const dotR = Math.round(sz * 0.28)
@@ -154,7 +191,7 @@ export class StampRenderer {
         const recY = padY + sz * 0.55
         ctx.textBaseline = 'middle'
         ctx.textAlign = 'left'
-        ctx.fillStyle = '#e53935'
+        ctx.fillStyle = isBw ? '#f4f3ef' : '#e53935'
         ctx.beginPath()
         ctx.arc(recX, recY, dotR, 0, Math.PI * 2)
         ctx.fill()
@@ -166,15 +203,15 @@ export class StampRenderer {
 
     if (options.mode === 'camcorder') {
       // 90s MiniDV / Sony Handycam style corner stamp
-      const sz = Math.round(baseFont * 0.80)
+      const sz = Math.round(baseFont * 0.78)
       ctx.font = `500 ${sz}px "IBM Plex Mono", monospace`
       ctx.shadowColor = 'rgba(0, 0, 0, 0.85)'
-      ctx.shadowBlur = 5
+      ctx.shadowBlur = Math.max(3, Math.round(sz * 0.2))
 
       ctx.textBaseline = 'top'
       ctx.textAlign = 'left'
       if (options.isRecording) {
-        ctx.fillStyle = '#ff3b30'
+        ctx.fillStyle = isBw ? '#f4f3ef' : '#ff3b30'
         ctx.beginPath()
         ctx.arc(padX + sz * 0.3, padY + sz * 0.45, sz * 0.28, 0, Math.PI * 2)
         ctx.fill()
@@ -201,74 +238,135 @@ export class StampRenderer {
 
     if (options.mode === 'vhs') {
       // Classic 1989 VHS camcorder OSD (PLAY / REC, SP, PM 2:41, DEC 29 2026)
-      const sz = Math.round(baseFont * 0.90)
+      const sz = Math.round(baseFont * 0.88)
       ctx.font = `500 ${sz}px "IBM Plex Mono", monospace`
       ctx.shadowColor = 'rgba(0, 0, 0, 0.9)'
-      ctx.shadowBlur = 3
+      ctx.shadowBlur = Math.max(2, Math.round(sz * 0.12))
 
       ctx.textBaseline = 'top'
       ctx.textAlign = 'left'
-      ctx.fillStyle = options.isRecording ? '#ff4d42' : '#f2f2ee'
-      ctx.fillText(options.isRecording ? '● REC' : 'PLAY ▸', padX, padY * 0.72)
+      ctx.fillStyle = options.isRecording && !isBw ? '#ff4d42' : '#f2f2ee'
+      ctx.fillText(options.isRecording ? '● REC' : 'PLAY ▸', padX, padY)
 
       ctx.textAlign = 'right'
       ctx.fillStyle = '#f2f2ee'
-      ctx.fillText('SP', w - padX, padY * 0.72)
+      ctx.fillText('SP', w - padX, padY)
 
       ctx.textBaseline = 'bottom'
       ctx.textAlign = 'left'
-      ctx.fillText(this.formatVhsTime(now), padX, h - padY * 0.98 - sz * 1.15)
-      ctx.fillText(this.formatVhsDate(now), padX, h - padY * 0.98)
+      ctx.fillText(this.formatVhsTime(now), padX, h - padY - sz * 1.15)
+      ctx.fillText(this.formatVhsDate(now), padX, h - padY)
 
       ctx.textAlign = 'right'
-      ctx.fillText(tcStr, w - padX, h - padY * 0.98)
+      ctx.fillText(tcStr, w - padX, h - padY)
       return true
     }
 
     if (options.mode === 'filmframe') {
-      // 35mm film rebate margin bars with amber edge codes (like scanned Kodak negatives)
-      const barH = Math.round(h * 0.08)
-      ctx.fillStyle = '#09090a'
-      ctx.fillRect(0, 0, w, barH)
-      ctx.fillRect(0, h - barH, w, barH)
+      // 35mm film rebate margin bars with subtle inner rounded gate corners and orange edge ticks
+      const barH = Math.round(h * 0.082)
+      const sidePad = Math.max(4, Math.round(w * 0.012))
+      const innerR = Math.max(6, Math.round(minDim * 0.018))
+      const rebateColor = '#09090a'
 
-      const sz = Math.max(12, Math.round(barH * 0.34))
+      // Draw full matte frame around a rounded inner exposure gate
+      ctx.save()
+      ctx.fillStyle = rebateColor
+      ctx.beginPath()
+      ctx.rect(0, 0, w, h)
+      const gx = sidePad
+      const gy = barH
+      const gw = Math.max(1, w - sidePad * 2)
+      const gh = Math.max(1, h - barH * 2)
+      ctx.moveTo(gx + innerR, gy)
+      ctx.lineTo(gx + gw - innerR, gy)
+      ctx.quadraticCurveTo(gx + gw, gy, gx + gw, gy + innerR)
+      ctx.lineTo(gx + gw, gy + gh - innerR)
+      ctx.quadraticCurveTo(gx + gw, gy + gh, gx + gw - innerR, gy + gh)
+      ctx.lineTo(gx + innerR, gy + gh)
+      ctx.quadraticCurveTo(gx, gy + gh, gx, gy + gh - innerR)
+      ctx.lineTo(gx, gy + innerR)
+      ctx.quadraticCurveTo(gx, gy, gx + innerR, gy)
+      ctx.closePath()
+      ctx.fill('evenodd')
+      ctx.restore()
+
+      // Crisp Kodak-style orange edge ticks along top and bottom gate seams
+      const tickColor = isBw ? 'rgba(232, 230, 224, 0.72)' : 'rgba(255, 138, 42, 0.80)'
+      const tickStep = Math.max(16, Math.round(w * 0.032))
+      const tickH = Math.max(3, Math.round(barH * 0.12))
+      const tickW = Math.max(1, Math.round(w * 0.0014))
+      ctx.fillStyle = tickColor
+      for (let tx = padX; tx < w - padX; tx += tickStep) {
+        ctx.fillRect(tx, barH - tickH - 1, tickW, tickH)
+        ctx.fillRect(tx, h - barH + 1, tickW, tickH)
+      }
+
+      const sz = Math.max(11, Math.round(barH * 0.30))
       ctx.font = `500 ${sz}px "IBM Plex Mono", monospace`
       ctx.shadowBlur = 0
-      ctx.fillStyle = 'rgba(232, 164, 72, 0.88)'
+      ctx.fillStyle = isBw ? 'rgba(238, 236, 230, 0.88)' : 'rgba(255, 146, 52, 0.90)'
       ctx.textBaseline = 'middle'
 
+      const stockLabel = rawStock ? stock.slice(0, 22) : 'DIGITAL RAW'
       ctx.textAlign = 'left'
-      ctx.fillText(`▸ ${frameNo}A   ${stock.slice(0, 18)}`, padX, barH * 0.52)
+      ctx.fillText(`▸ ${frameNo}A   ${stockLabel}`, padX, barH * 0.44)
       ctx.textAlign = 'right'
-      ctx.fillText(`SAFETY FILM   ${dateStr}`, w - padX, barH * 0.52)
+      ctx.fillText(`SAFETY FILM   ${dateStr}`, w - padX, barH * 0.44)
 
       ctx.textAlign = 'left'
-      ctx.fillText(`NXR 400`, padX, h - barH * 0.48)
+      ctx.fillText(stockLabel, padX, h - barH * 0.44)
       ctx.textAlign = 'center'
-      ctx.fillText(`▸ ${frameNo}`, w / 2, h - barH * 0.48)
+      ctx.fillText(`▸ ${frameNo}`, w / 2, h - barH * 0.44)
       ctx.textAlign = 'right'
-      ctx.fillText(clockStr.slice(0, 5), w - padX, h - barH * 0.48)
+      ctx.fillText(clockStr.slice(0, 5), w - padX, h - barH * 0.44)
       return true
     }
 
     if (options.mode === 'cine') {
-      // 2.39:1 cinema scope matte letterbox bars with quiet caption inside lower mat
-      const barH = Math.round(h * 0.115)
-      ctx.fillStyle = '#050506'
-      ctx.fillRect(0, 0, w, barH)
-      ctx.fillRect(0, h - barH, w, barH)
+      // Dynamic 2.39:1 cinema scope matte (gracefully clamped on portrait so it never slits the frame)
+      const aspect = w / Math.max(1, h)
+      let barH = 0
+      if (aspect >= 1.15) {
+        if (aspect < 2.39) {
+          const activeH = w / 2.39
+          barH = Math.round((h - activeH) / 2)
+        }
+      } else {
+        // Portrait fallback: gentle letterbox framing that keeps the subject open
+        const targetRatio = Math.max(aspect * 1.18, 0.72)
+        const activeH = w / targetRatio
+        barH = Math.max(0, Math.round((h - activeH) / 2))
+      }
 
-      const sz = Math.max(11, Math.round(barH * 0.22))
-      ctx.font = `400 ${sz}px "IBM Plex Mono", monospace`
-      ctx.shadowBlur = 0
-      ctx.fillStyle = 'rgba(244, 243, 239, 0.62)'
-      ctx.textBaseline = 'middle'
+      if (barH > 0) {
+        ctx.fillStyle = '#050506'
+        ctx.fillRect(0, 0, w, barH)
+        ctx.fillRect(0, h - barH, w, barH)
 
-      ctx.textAlign = 'left'
-      ctx.fillText(stock.slice(0, 22), padX, h - barH * 0.48)
-      ctx.textAlign = 'right'
-      ctx.fillText(options.isRecording ? `REC  ${tcStr}` : dateStr, w - padX, h - barH * 0.48)
+        const sz = Math.max(10, Math.round(barH * 0.16))
+        ctx.font = `400 ${sz}px "IBM Plex Mono", monospace`
+        ctx.shadowBlur = 0
+        ctx.fillStyle = 'rgba(244, 243, 239, 0.56)'
+        ctx.textBaseline = 'middle'
+
+        ctx.textAlign = 'left'
+        ctx.fillText(rawStock ? stock.slice(0, 24) : '2.39:1', padX, h - barH * 0.5)
+        ctx.textAlign = 'right'
+        ctx.fillText(options.isRecording ? `REC  ${tcFramesStr}` : dateStr, w - padX, h - barH * 0.5)
+      } else {
+        // Already ultrawide >= 2.39:1: just render a quiet edge caption
+        const sz = Math.round(baseFont * 0.52)
+        ctx.font = `400 ${sz}px "IBM Plex Mono", monospace`
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.72)'
+        ctx.shadowBlur = 4
+        ctx.fillStyle = 'rgba(244, 243, 239, 0.72)'
+        ctx.textBaseline = 'bottom'
+        ctx.textAlign = 'left'
+        ctx.fillText(rawStock ? stock.slice(0, 24) : '2.39:1', padX, h - padY)
+        ctx.textAlign = 'right'
+        ctx.fillText(options.isRecording ? `REC  ${tcFramesStr}` : dateStr, w - padX, h - padY)
+      }
       return true
     }
 

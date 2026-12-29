@@ -2,15 +2,15 @@ import type { LutCatalogFile, LutEntry } from './types'
 
 export const CURATED_LUT_IDS: string[] = [
   'kodak_portra_400_nc',
-  'kodak_portra_400_vc',
+  'kodak_portra_400_vc_3',
   'kodak_portra_160_vc',
   'kodak_ektar_100',
   'kodak_kodachrome_64',
-  'kodak_tri_x_400',
+  'kodak_tri_x_400_5',
   'kodak_2383_constlmap',
-  'fuji_400h',
+  'fuji_400h_3',
   'fuji_velvia_50',
-  'fuji_superia_400',
+  'fuji_superia_400_3',
   'fuji_neopan_acros_100',
   'fuji_xtrans_iii_classic_chrome',
   'fuji_xtrans_iii_astia',
@@ -29,9 +29,65 @@ export const CATEGORY_LABELS: Record<string, string> = {
   Print: 'Print',
   Bw: 'B&W',
   Fujixtransiii: 'X-Trans',
-  'Instant Pro': 'Inst Pro',
+  'Instant Pro': 'Instant',
   'Instant Consumer': 'Inst Con',
   Custom: 'Custom',
+}
+
+// Re-group neutral Polaroid 669/690 display entries under Instant Pro without mutating raw IDs
+const CATEGORY_OVERRIDES: Record<string, string> = {
+  polaroid_669: 'Instant Pro',
+  polaroid_690: 'Instant Pro',
+}
+
+const NAME_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bXtrans\s+Iii\b/g, 'X-Trans III'],
+  [/\bXtrans\b/g, 'X-Trans'],
+  [/\bIii\b/g, 'III'],
+  [/\bHp\s+5\b/g, 'HP5'],
+  [/\bFp\s+4\b/g, 'FP4'],
+  [/\bXp\s+2\b/g, 'XP2'],
+  [/\bHps\b/g, 'HPS'],
+  [/\bFp-100C\b/g, 'FP-100C'],
+  [/\bFp-3000B\b/g, 'FP-3000B'],
+  [/\bFp\b/g, 'FP'],
+  [/\bPx-100Uv\+/g, 'PX-100UV+'],
+  [/\bPx-680\b/g, 'PX-680'],
+  [/\bPx-70\b/g, 'PX-70'],
+  [/\bVc\b/g, 'VC'],
+  [/\bNc\b/g, 'NC'],
+  [/\bUc\b/g, 'UC'],
+  [/\bHc\b/g, 'HC'],
+  [/\bHg\b/g, 'HG'],
+  [/\bCn\b/g, 'CN'],
+  [/\bBw\b/g, 'B&W'],
+  [/\bIr\b/g, 'IR'],
+  [/\bApx\b/g, 'APX'],
+  [/\bHie\b/g, 'HIE'],
+  [/\bHs\b/g, 'HS'],
+  [/\bGx\b/g, 'GX'],
+  [/\bVs\b/g, 'VS'],
+  [/\bTmax\b/g, 'T-Max'],
+  [/\bXpro\b/g, 'X-Pro'],
+  [/\bConstlmap\b/g, 'Print'],
+  [/\bConstlclip\b/g, 'Print Clip'],
+  [/\bCuspclip\b/g, 'Cusp Clip'],
+]
+
+export function formatLutDisplayName(raw: string): string {
+  let out = raw.trim()
+  for (const [pattern, replacement] of NAME_REPLACEMENTS) {
+    out = out.replace(pattern, replacement)
+  }
+  return out
+}
+
+export function isBwLut(entry: LutEntry | null): boolean {
+  if (!entry) return false
+  if (entry.category === 'Bw') return true
+  return /tri[- ]?x|t[- ]?max|tmax|neopan|acros|hp\s?5|fp\s?4|delta|pan\s?f|ortho|mono|ilford|xp\s?2|bw\s?400|fp-3000b|polaroid\s?66[457]|polaroid\s?672|\bir\b|\bhie\b|apx|retro\s?80s|retro\s?100/i.test(
+    `${entry.id} ${entry.name}`
+  )
 }
 
 interface LoadedCatalog {
@@ -62,15 +118,24 @@ export async function loadLutCatalog(): Promise<LoadedCatalog> {
     const binary = new Uint8Array(await binRes.arrayBuffer())
     const byId = new Map<string, LutEntry>()
     const catSet = new Set<string>()
+    const entries: LutEntry[] = new Array(meta.luts.length)
 
-    for (const entry of meta.luts) {
+    for (let i = 0; i < meta.luts.length; i++) {
+      const raw = meta.luts[i]
+      // Preserve raw id/offset/length/size so localStorage and binary slicing stay intact
+      const entry: LutEntry = {
+        ...raw,
+        name: formatLutDisplayName(raw.name),
+        category: CATEGORY_OVERRIDES[raw.id] ?? raw.category,
+      }
+      entries[i] = entry
       byId.set(entry.id, entry)
       catSet.add(entry.category)
     }
 
     const orderedCategories = Array.from(catSet).sort((a, b) => a.localeCompare(b))
     cachedCatalog = {
-      entries: meta.luts,
+      entries,
       byId,
       categories: orderedCategories,
       binary,

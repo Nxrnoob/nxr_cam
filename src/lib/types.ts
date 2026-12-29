@@ -115,8 +115,8 @@ export const DEFAULT_QUALITY: QualityParams = {
   burstFrames: 8,
   captureFormat: 'image/jpeg',
   captureQuality: 0.94,
-  mirrorPreview: true,
-  mirrorCapture: true,
+  mirrorPreview: false,
+  mirrorCapture: false,
 }
 
 export const RESOLUTION_PRESETS: ResolutionPreset[] = [

@@ -8,6 +8,7 @@
   import {
     CATEGORY_LABELS,
     getCuratedMatches,
+    isBwLut,
     loadLutCatalog,
     parseCubeLut,
   } from './lib/lutCatalog'
@@ -35,7 +36,7 @@
   type ToolsTab = 'film' | 'quality'
   type FlashMode = 'off' | 'white' | 'warm'
 
-  const SETTINGS_KEY = 'nxr-cam-settings-v2'
+  const SETTINGS_KEY = 'nxr-cam-settings-v3'
   const VIDEO_LIMITS = [15, 30, 60]
   const BURST_OPTIONS = [4, 6, 8, 12]
   const DIAL_TICKS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5]
@@ -70,7 +71,7 @@
   })
   let fitFrame = $state(false)
   let gridMode: GridMode = $state('off')
-  let stampMode: StampMode = $state('date')
+  let stampMode: StampMode = $state('off')
   let splitCompare = $state(false)
   let splitPos = $state(0.5)
   let draggingSplit = $state(false)
@@ -96,11 +97,18 @@
   let message = $state('Starting camera')
   let note = $state('')
   let noteTimeout: number | undefined
+  let srAnnouncement = $state('')
+  let settingsSaveTimer: number | undefined
+  let pendingSettingsJson: string | null = null
   let barrelLoud = $state(false)
   let barrelTimeout: number | undefined
 
   let reviewOpen = $state(false)
   let reviewItem: GalleryItem | null = $state(null)
+  let reviewOverlayEl: HTMLDivElement | null = $state(null)
+  let reviewRetakeBtn: HTMLButtonElement | null = $state(null)
+  let reviewPrevFocus: HTMLElement | null = null
+  let wasReviewOpen = false
   let galleryOpen = $state(false)
   let shutterFlash = $state(false)
   let isCapturingBurst = $state(false)
@@ -175,6 +183,13 @@
     return RESOLUTION_PRESETS[selectedPresetIndex] ?? RESOLUTION_PRESETS[2]
   }
 
+  function announce(text: string) {
+    srAnnouncement = ''
+    requestAnimationFrame(() => {
+      srAnnouncement = text
+    })
+  }
+
   function setNote(text: string, timeout = 1800) {
     note = text
     window.clearTimeout(noteTimeout)
@@ -224,29 +239,38 @@
     }
   }
 
-  $effect(() => {
+  function flushSettingsSave() {
+    if (pendingSettingsJson === null) return
     try {
-      localStorage.setItem(
-        SETTINGS_KEY,
-        JSON.stringify({
-          mode,
-          facing,
-          audioEnabled,
-          soundEnabled,
-          fitFrame,
-          stampMode,
-          flashMode,
-          maxVideoSeconds,
-          selectedPresetIndex,
-          currentDeviceId,
-          favorites,
-          quality: $state.snapshot(quality),
-          grade: $state.snapshot(grade),
-        })
-      )
+      localStorage.setItem(SETTINGS_KEY, pendingSettingsJson)
     } catch {
       // ignore
     }
+    pendingSettingsJson = null
+  }
+
+  $effect(() => {
+    const serialized = JSON.stringify({
+      mode,
+      facing,
+      audioEnabled,
+      soundEnabled,
+      fitFrame,
+      stampMode,
+      flashMode,
+      maxVideoSeconds,
+      selectedPresetIndex,
+      currentDeviceId,
+      favorites,
+      quality: $state.snapshot(quality),
+      grade: $state.snapshot(grade),
+    })
+    pendingSettingsJson = serialized
+    window.clearTimeout(settingsSaveTimer)
+    settingsSaveTimer = window.setTimeout(() => {
+      flushSettingsSave()
+      settingsSaveTimer = undefined
+    }, 250)
   })
 
   // Read ALL reactive deps BEFORE the null guard so Svelte 5 always tracks them
@@ -257,9 +281,7 @@
     const pos = splitPos
     const p = pipeline
     if (!p) return
-    p.setGrade(snapGrade)
-    p.setQuality(snapQuality)
-    p.setSplitCompare(cmp, pos)
+    p.setState(snapGrade, snapQuality, { enabled: cmp, pos })
   })
 
   $effect(() => {
@@ -306,6 +328,7 @@
     } else {
       pipeline?.setDigitalZoom(Math.max(1, clamped))
     }
+    announce(`Zoom ${clamped === Math.round(clamped) ? clamped : clamped.toFixed(1)}x`)
   }
 
   function touchDist(a: Touch, b: Touch): number {
@@ -341,6 +364,8 @@
       recordingSeconds,
       frameCount: galleryCount,
       stockName: activeLutEntry?.name,
+      fps: streamStats.fps || activePreset().frameRate,
+      isBw: isBwLut(activeLutEntry),
     })
     if (changed) {
       p.uploadStamp(stamper.getCanvas(), stampMode !== 'off')
@@ -355,8 +380,43 @@
     void activeLutEntry
     void streamStats.width
     void streamStats.height
+    void streamStats.fps
+    void selectedPresetIndex
     void pipeline
     syncStamp()
+  })
+
+  // Only tick the 1s stamp refresh when a burn-in stamp is active and tab is visible
+  $effect(() => {
+    const activeStamp = stampMode !== 'off'
+    const ready = bootState === 'ready'
+    if (!ready || !activeStamp) {
+      window.clearInterval(stampTimer)
+      stampTimer = undefined
+      return
+    }
+    stampTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') syncStamp()
+    }, 1000)
+    return () => {
+      window.clearInterval(stampTimer)
+      stampTimer = undefined
+    }
+  })
+
+  // Manage focus entry, restore, and Tab trap for review overlay dialog
+  $effect(() => {
+    const isOpen = reviewOpen && reviewItem !== null
+    if (isOpen && !wasReviewOpen) {
+      reviewPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      void tick().then(() => reviewRetakeBtn?.focus())
+    } else if (!isOpen && wasReviewOpen) {
+      if (reviewPrevFocus && reviewPrevFocus.isConnected) {
+        reviewPrevFocus.focus()
+      }
+      reviewPrevFocus = null
+    }
+    wasReviewOpen = isOpen
   })
 
   // Keep WebGL pipeline aware of recording state so mobile switches to single-pass turbo mode
@@ -524,6 +584,10 @@
 
   async function switchCamera() {
     if (bootState !== 'ready') return
+    if (isRecording) {
+      setNote('Stop recording first')
+      return
+    }
     if (videoInputs.length > 1) {
       const idx = videoInputs.findIndex((d) => d.deviceId === currentDeviceId)
       currentDeviceId = videoInputs[(idx + 1) % videoInputs.length]?.deviceId ?? ''
@@ -533,9 +597,18 @@
       currentDeviceId = ''
       await startCamera(false)
     }
+    if (bootState === 'ready') {
+      const label = streamStats.deviceLabel || (facing === 'user' ? 'Front camera' : 'Rear camera')
+      setNote(label)
+      announce(`Switched to ${label}`)
+    }
   }
 
   async function changeResolution(index: number) {
+    if (isRecording) {
+      setNote('Stop recording first')
+      return
+    }
     selectedPresetIndex = index
     if (bootState !== 'ready') return
     const ok = await camera.applyResolution(activePreset())
@@ -551,13 +624,19 @@
   }
 
   async function toggleAudio() {
+    if (isRecording) {
+      setNote('Stop recording first')
+      return
+    }
     audioEnabled = !audioEnabled
     if (!audioEnabled) {
       camera.stopAudio()
+      announce('Microphone off')
       return
     }
     try {
       await camera.enableAudio()
+      announce('Microphone on')
     } catch {
       audioEnabled = false
       setNote('Mic denied')
@@ -703,16 +782,31 @@
   function startRecording() {
     if (bootState !== 'ready' || !canvasEl || isRecording) return
 
+    const fps = streamStats.fps || activePreset().frameRate
+    const rawTrack = camera.getVideoTrack()
+    // Bypass canvas captureStream when pipeline is completely neutral so Raw video encodes straight from hardware
+    const directVideoTrack =
+      pipeline && pipeline.isNeutral() && stampMode === 'off' && rawTrack ? rawTrack : null
+    const recWidth = directVideoTrack
+      ? streamStats.width || canvasEl.width
+      : canvasEl.width || streamStats.width
+    const recHeight = directVideoTrack
+      ? streamStats.height || canvasEl.height
+      : canvasEl.height || streamStats.height
+
     const ok = recorder.start({
       canvas: canvasEl,
       audioTrack: audioEnabled ? camera.getAudioTrack() : null,
-      fps: streamStats.fps || activePreset().frameRate,
-      width: canvasEl.width || streamStats.width,
-      height: canvasEl.height || streamStats.height,
+      fps,
+      width: recWidth,
+      height: recHeight,
+      directVideoTrack,
+      quality: quality.captureQuality,
       onStop: (result) => {
         clearRecordingTimers()
         isRecording = false
         pipeline?.setRecordingMode(false, isMobile)
+        announce('Recording stopped')
         if (!result) return
         triggerCaptureFeedback()
         reviewItem = addGalleryItem(
@@ -722,8 +816,8 @@
           result.mime,
           {
             lutName: activeLutEntry?.name ?? 'Raw',
-            width: canvasEl?.width,
-            height: canvasEl?.height,
+            width: recWidth,
+            height: recHeight,
           }
         )
         reviewOpen = true
@@ -736,6 +830,7 @@
     }
 
     isRecording = true
+    announce('Recording started')
     pipeline?.setRecordingMode(true, isMobile)
     reviewOpen = false
     recordingSeconds = 0
@@ -863,6 +958,26 @@
     ;(e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId)
   }
 
+  function onSplitKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      e.stopPropagation()
+      splitPos = Math.max(0.05, Number((splitPos - 0.05).toFixed(2)))
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      e.stopPropagation()
+      splitPos = Math.min(0.95, Number((splitPos + 0.05).toFixed(2)))
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      e.stopPropagation()
+      splitPos = 0.05
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      e.stopPropagation()
+      splitPos = 0.95
+    }
+  }
+
   async function requestWakeLock() {
     if (!('wakeLock' in navigator) || wakeLock) return
     try {
@@ -887,9 +1002,35 @@
       else if (toolsOpen) toolsOpen = false
       return
     }
-    if (bootState !== 'ready' || galleryOpen) return
+    if (reviewOpen && event.key === 'Tab' && reviewOverlayEl) {
+      const focusables = Array.from(
+        reviewOverlayEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], video[controls], [tabindex]:not([tabindex="-1"])'
+        )
+      )
+      if (focusables.length > 0) {
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
+      }
+      return
+    }
+    if (event.defaultPrevented || bootState !== 'ready' || galleryOpen || reviewOpen) return
     const target = event.target as HTMLElement | null
-    if (target && ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(target.tagName)) return
+    if (
+      target &&
+      (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(target.tagName) ||
+        target.getAttribute('role') === 'slider' ||
+        target.closest('[role="slider"]'))
+    ) {
+      return
+    }
 
     if (event.code === 'Space') {
       event.preventDefault()
@@ -949,12 +1090,13 @@
     await startCamera(true)
     await lutTask
     fullscreenActive = Boolean(document.fullscreenElement)
-    stampTimer = window.setInterval(syncStamp, 1000)
   })
 
   onDestroy(() => {
     stopThumbJob()
     window.clearInterval(stampTimer)
+    window.clearTimeout(settingsSaveTimer)
+    flushSettingsSave()
     clearRecordingTimers()
     window.clearTimeout(noteTimeout)
     window.clearTimeout(barrelTimeout)
@@ -976,7 +1118,7 @@
     <div
       bind:this={shellEl}
       class="camera-shell"
-      role="application"
+      role="region"
       aria-label="Camera viewfinder"
       onwheel={handleBarrelWheel}
       ontouchstart={handleTouchStart}
@@ -987,10 +1129,12 @@
       <video bind:this={videoEl} autoplay playsinline muted></video>
       <canvas bind:this={canvasEl} class="filter-canvas" class:fit={fitFrame}></canvas>
 
-      <div class="bracket tl"></div>
-      <div class="bracket tr"></div>
-      <div class="bracket bl"></div>
-      <div class="bracket br"></div>
+      {#if stampMode !== 'filmframe' && stampMode !== 'cine'}
+        <div class="bracket tl"></div>
+        <div class="bracket tr"></div>
+        <div class="bracket bl"></div>
+        <div class="bracket br"></div>
+      {/if}
 
       {#if gridMode !== 'off'}
         <div class="grid-overlay" class:thirds={gridMode === 'thirds'} class:crosshair={gridMode === 'crosshair'}></div>
@@ -1013,10 +1157,12 @@
           aria-valuemin={5}
           aria-valuemax={95}
           aria-valuenow={Math.round(splitPos * 100)}
+          aria-valuetext={`${Math.round(splitPos * 100)}% graded`}
           onpointerdown={onSplitDown}
           onpointermove={onSplitMove}
           onpointerup={onSplitUp}
           onpointercancel={onSplitUp}
+          onkeydown={onSplitKeydown}
         >
           <div class="split-knob">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
@@ -1033,7 +1179,7 @@
       <div class="hud-readout">
         <strong>{String(galleryCount).padStart(2, '0')}</strong>
         {#if isRecording}
-          <span class="jp-rec">録画 {formatTimer(recordingSeconds)}</span>
+          <span class="jp-rec" aria-live="off">録画 {formatTimer(recordingSeconds)}</span>
         {:else}
           <span class="jp-chip">静止</span>
         {/if}
@@ -1043,11 +1189,11 @@
         {/if}
         {#if videoInputs.length > 1}
           <button
-            class="icon-btn"
-            style="width:30px;height:30px;"
+            class="icon-btn hud-switch-btn"
             type="button"
+            aria-disabled={isRecording}
             onclick={switchCamera}
-            title="Switch camera"
+            title={isRecording ? 'Stop recording first' : 'Switch camera'}
             aria-label="Switch camera"
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -1066,9 +1212,10 @@
           class:flash-active={flashMode === 'white'}
           class:flash-warm={flashMode === 'warm'}
           type="button"
+          aria-pressed={flashMode !== 'off'}
           onclick={cycleFlash}
           title="Screen flash: {flashMode} (L)"
-          aria-label="Screen flash"
+          aria-label="Screen flash ({flashMode})"
         >
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
@@ -1079,9 +1226,10 @@
           class="icon-btn"
           class:active={gridMode !== 'off'}
           type="button"
+          aria-pressed={gridMode !== 'off'}
           onclick={cycleGrid}
           title="Grid (G)"
-          aria-label="Grid"
+          aria-label="Grid ({gridMode})"
         >
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
             <rect x="3" y="3" width="18" height="18" />
@@ -1093,6 +1241,7 @@
           class="icon-btn"
           class:active={splitCompare}
           type="button"
+          aria-pressed={splitCompare}
           onclick={() => (splitCompare = !splitCompare)}
           title="Compare A/B (\\)"
           aria-label="Compare"
@@ -1107,6 +1256,7 @@
           class="icon-btn"
           class:active={quality.mirrorPreview}
           type="button"
+          aria-pressed={quality.mirrorPreview}
           onclick={() => (quality.mirrorPreview = !quality.mirrorPreview)}
           title="Mirror (M)"
           aria-label="Mirror"
@@ -1120,6 +1270,7 @@
           class="icon-btn hide-mobile"
           class:active={fitFrame}
           type="button"
+          aria-pressed={fitFrame}
           onclick={() => (fitFrame = !fitFrame)}
           title={fitFrame ? 'Fill viewport' : 'Fit full sensor'}
           aria-label="Fit or fill"
@@ -1134,6 +1285,7 @@
           class="icon-btn hide-mobile"
           class:active={fullscreenActive}
           type="button"
+          aria-pressed={fullscreenActive}
           onclick={toggleFullscreen}
           title="Fullscreen (F)"
           aria-label="Fullscreen"
@@ -1155,10 +1307,18 @@
       role="button"
       tabindex="0"
       aria-label="Cycle film stock (scroll or click)"
+      aria-expanded={stocksOpen}
+      aria-controls="stocks-drawer"
       title="Scroll to cycle stocks · click to open library"
       onwheel={(e) => { e.preventDefault(); e.stopPropagation(); cycleLut(e.deltaY > 0 ? 1 : -1) }}
       onclick={() => { stocksOpen = !stocksOpen; if (stocksOpen) toolsOpen = false }}
-      onkeydown={(e) => { if (e.key === 'Enter') stocksOpen = !stocksOpen }}
+      onkeydown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          stocksOpen = !stocksOpen
+          if (stocksOpen) toolsOpen = false
+        }
+      }}
     >
       <span class="barrel-label" class:loud={barrelLoud}>
         {activeLutEntry ? activeLutEntry.name : 'Raw'}
@@ -1178,6 +1338,7 @@
             class="zoom-chip"
             class:active={Math.abs(zoomValue - z) < 0.15}
             type="button"
+            aria-pressed={Math.abs(zoomValue - z) < 0.15}
             onclick={() => setZoom(z)}
           >
             {z === Math.round(z) ? `${z}x` : `${z.toFixed(1)}x`}
@@ -1217,6 +1378,8 @@
           class="icon-btn bordered"
           class:active={stocksOpen}
           type="button"
+          aria-expanded={stocksOpen}
+          aria-controls="stocks-drawer"
           onclick={() => { stocksOpen = !stocksOpen; if (stocksOpen) toolsOpen = false }}
           title="Film stocks (S)"
           aria-label="Film stocks"
@@ -1250,9 +1413,10 @@
           class="icon-btn bordered"
           class:active={mode === 'video'}
           type="button"
+          aria-pressed={mode === 'video'}
           onclick={() => (mode = mode === 'photo' ? 'video' : 'photo')}
           title={mode === 'photo' ? 'Switch to video (V)' : 'Switch to photo (V)'}
-          aria-label="Toggle photo or video"
+          aria-label={mode === 'photo' ? 'Switch to video mode' : 'Switch to photo mode'}
         >
           {#if mode === 'photo'}
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
@@ -1271,6 +1435,8 @@
           class="icon-btn bordered"
           class:active={toolsOpen}
           type="button"
+          aria-expanded={toolsOpen}
+          aria-controls="tools-drawer"
           onclick={() => { toolsOpen = !toolsOpen; if (toolsOpen) stocksOpen = false }}
           title="Tools (I)"
           aria-label="Tools"
@@ -1285,7 +1451,14 @@
     </footer>
 
     <!-- Film Stocks Drawer (closed by default) -->
-    <aside class="drawer stocks" class:closed={!stocksOpen} aria-label="Film stocks">
+    <aside
+      id="stocks-drawer"
+      class="drawer stocks"
+      class:closed={!stocksOpen}
+      inert={!stocksOpen}
+      aria-hidden={!stocksOpen}
+      aria-label="Film stocks"
+    >
       <div class="drawer-head">
         <span class="drawer-title">Film stocks ({allLuts.length})</span>
         <button class="drawer-close" type="button" onclick={() => (stocksOpen = false)} aria-label="Close">
@@ -1302,6 +1475,7 @@
             class="cat-btn"
             class:active={selectedCategory === cat}
             type="button"
+            aria-pressed={selectedCategory === cat}
             onclick={() => (selectedCategory = cat)}
           >
             {cat === 'Curated' ? 'Curated' : (CATEGORY_LABELS[cat] ?? cat)}
@@ -1313,6 +1487,7 @@
         <input
           bind:this={searchEl}
           type="search"
+          aria-label="Search film stocks"
           placeholder="Search stocks..."
           bind:value={lutSearch}
         />
@@ -1337,7 +1512,14 @@
     </aside>
 
     <!-- Tools Drawer (closed by default) -->
-    <aside class="drawer right" class:closed={!toolsOpen} aria-label="Tools">
+    <aside
+      id="tools-drawer"
+      class="drawer right"
+      class:closed={!toolsOpen}
+      inert={!toolsOpen}
+      aria-hidden={!toolsOpen}
+      aria-label="Tools"
+    >
       <div class="drawer-head">
         <span class="drawer-title">Tools</span>
         <button class="drawer-close" type="button" onclick={() => (toolsOpen = false)} aria-label="Close">
@@ -1348,16 +1530,39 @@
         </button>
       </div>
 
-      <div class="drawer-tabs" role="tablist">
-        <button class="drawer-tab" class:active={toolsTab === 'film'} type="button" role="tab" onclick={() => (toolsTab = 'film')}>
+      <div class="drawer-tabs" role="tablist" aria-label="Tools sections">
+        <button
+          id="tab-film"
+          class="drawer-tab"
+          class:active={toolsTab === 'film'}
+          type="button"
+          role="tab"
+          aria-selected={toolsTab === 'film'}
+          aria-controls="panel-tools"
+          onclick={() => (toolsTab = 'film')}
+        >
           Film
         </button>
-        <button class="drawer-tab" class:active={toolsTab === 'quality'} type="button" role="tab" onclick={() => (toolsTab = 'quality')}>
+        <button
+          id="tab-quality"
+          class="drawer-tab"
+          class:active={toolsTab === 'quality'}
+          type="button"
+          role="tab"
+          aria-selected={toolsTab === 'quality'}
+          aria-controls="panel-tools"
+          onclick={() => (toolsTab = 'quality')}
+        >
           Quality
         </button>
       </div>
 
-      <div class="drawer-body">
+      <div
+        id="panel-tools"
+        class="drawer-body"
+        role="tabpanel"
+        aria-labelledby={toolsTab === 'film' ? 'tab-film' : 'tab-quality'}
+      >
         {#if toolsTab === 'film'}
           <div class="stock-meta-row">
             <span class="stock-meta-name">{activeLutEntry?.name ?? 'Raw'}</span>
@@ -1366,6 +1571,7 @@
                 class="star-btn"
                 class:active={favorites.includes(activeLutEntry.id)}
                 type="button"
+                aria-pressed={favorites.includes(activeLutEntry.id)}
                 onclick={() => toggleFavorite(activeLutEntry!.id)}
                 aria-label="Favorite stock"
               >
@@ -1403,13 +1609,26 @@
 
           <div class="ctrl-row">
             <span>VHS FX</span>
-            <button class="flat-toggle" class:active={grade.vhsEffect} type="button" onclick={() => (grade.vhsEffect = !grade.vhsEffect)} aria-label="VHS FX"></button>
+            <button
+              class="flat-toggle"
+              class:active={grade.vhsEffect}
+              type="button"
+              role="switch"
+              aria-checked={grade.vhsEffect}
+              onclick={() => (grade.vhsEffect = !grade.vhsEffect)}
+              aria-label="VHS FX"
+            ></button>
           </div>
 
           <div class="section-rule">Watermark</div>
-          <div class="seg-flat">
+          <div class="seg-flat" role="group" aria-label="Watermark style">
             {#each STAMP_OPTIONS as [val, lbl]}
-              <button class:active={stampMode === val} type="button" onclick={() => (stampMode = val)}>
+              <button
+                class:active={stampMode === val}
+                type="button"
+                aria-pressed={stampMode === val}
+                onclick={() => (stampMode = val)}
+              >
                 {lbl}
               </button>
             {/each}
@@ -1419,6 +1638,9 @@
             <span>Resolution</span>
             <select
               class="flat-select"
+              aria-label="Resolution"
+              disabled={isRecording}
+              title={isRecording ? 'Stop recording first' : 'Resolution'}
               value={selectedPresetIndex}
               onchange={(e) => changeResolution(Number((e.target as HTMLSelectElement).value))}
             >
@@ -1430,9 +1652,14 @@
 
           <div class="ctrl-row">
             <span>Flash</span>
-            <div class="seg-flat">
+            <div class="seg-flat" role="group" aria-label="Screen flash mode">
               {#each ['off', 'white', 'warm'] as f}
-                <button class:active={flashMode === f} type="button" onclick={() => (flashMode = f as FlashMode)}>
+                <button
+                  class:active={flashMode === f}
+                  type="button"
+                  aria-pressed={flashMode === f}
+                  onclick={() => (flashMode = f as FlashMode)}
+                >
                   {f}
                 </button>
               {/each}
@@ -1441,9 +1668,14 @@
 
           <div class="ctrl-row">
             <span>Format</span>
-            <div class="seg-flat">
+            <div class="seg-flat" role="group" aria-label="Photo format">
               {#each ['image/jpeg', 'image/png', 'image/webp'] as fmt}
-                <button class:active={quality.captureFormat === fmt} type="button" onclick={() => (quality.captureFormat = fmt as CaptureFormat)}>
+                <button
+                  class:active={quality.captureFormat === fmt}
+                  type="button"
+                  aria-pressed={quality.captureFormat === fmt}
+                  onclick={() => (quality.captureFormat = fmt as CaptureFormat)}
+                >
                   {fmt === 'image/jpeg' ? 'JPG' : fmt === 'image/png' ? 'PNG' : 'WEBP'}
                 </button>
               {/each}
@@ -1454,34 +1686,68 @@
             <span>Burst stack</span>
             <div style="display:flex;align-items:center;gap:6px;">
               {#if quality.burstEnabled}
-                <select class="flat-select" bind:value={quality.burstFrames}>
+                <select class="flat-select" aria-label="Burst frames" bind:value={quality.burstFrames}>
                   {#each BURST_OPTIONS as f}
                     <option value={f}>{f}f</option>
                   {/each}
                 </select>
               {/if}
-              <button class="flat-toggle" class:active={quality.burstEnabled} type="button" onclick={() => (quality.burstEnabled = !quality.burstEnabled)} aria-label="Burst stack"></button>
+              <button
+                class="flat-toggle"
+                class:active={quality.burstEnabled}
+                type="button"
+                role="switch"
+                aria-checked={quality.burstEnabled}
+                onclick={() => (quality.burstEnabled = !quality.burstEnabled)}
+                aria-label="Burst stack"
+              ></button>
             </div>
           </div>
 
           <div class="ctrl-row">
             <span>Microphone</span>
-            <button class="flat-toggle" class:active={audioEnabled} type="button" onclick={toggleAudio} aria-label="Microphone"></button>
+            <button
+              class="flat-toggle"
+              class:active={audioEnabled}
+              type="button"
+              role="switch"
+              aria-checked={audioEnabled}
+              aria-disabled={isRecording}
+              title={isRecording ? 'Stop recording first' : 'Microphone'}
+              onclick={toggleAudio}
+              aria-label="Microphone"
+            ></button>
           </div>
 
           <div class="ctrl-row">
             <span>Mirror saved</span>
-            <button class="flat-toggle" class:active={quality.mirrorCapture} type="button" onclick={() => (quality.mirrorCapture = !quality.mirrorCapture)} aria-label="Mirror saved"></button>
+            <button
+              class="flat-toggle"
+              class:active={quality.mirrorCapture}
+              type="button"
+              role="switch"
+              aria-checked={quality.mirrorCapture}
+              onclick={() => (quality.mirrorCapture = !quality.mirrorCapture)}
+              aria-label="Mirror saved"
+            ></button>
           </div>
 
           <div class="ctrl-row">
             <span>Shutter sound</span>
-            <button class="flat-toggle" class:active={soundEnabled} type="button" onclick={() => (soundEnabled = !soundEnabled)} aria-label="Shutter sound"></button>
+            <button
+              class="flat-toggle"
+              class:active={soundEnabled}
+              type="button"
+              role="switch"
+              aria-checked={soundEnabled}
+              onclick={() => (soundEnabled = !soundEnabled)}
+              aria-label="Shutter sound"
+            ></button>
           </div>
 
           <div class="ctrl-row">
             <span>Video limit</span>
-            <select class="flat-select" bind:value={maxVideoSeconds}>
+            <select class="flat-select" aria-label="Video limit" bind:value={maxVideoSeconds}>
               {#each VIDEO_LIMITS as s}
                 <option value={s}>{s}s</option>
               {/each}
@@ -1575,6 +1841,9 @@
       <div class="fallback-box">
         <p class="fallback-title">{bootState === 'loading' ? 'Starting camera' : 'Camera unavailable'}</p>
         <p class="fallback-msg">{message}</p>
+        {#if bootState === 'blocked'}
+          <p class="fallback-tip">Open browser site settings, allow Camera access, then tap Retry.</p>
+        {/if}
         {#if bootState !== 'loading'}
           <button class="flat-btn solid" style="padding:0 20px;" type="button" onclick={() => startCamera(false)}>Retry</button>
         {/if}
@@ -1582,12 +1851,14 @@
     </section>
   {/if}
 
+  <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{srAnnouncement}</div>
+
   {#if note}
-    <div class="toast">{note}</div>
+    <div class="toast" role="status" aria-live="polite">{note}</div>
   {/if}
 
   {#if reviewOpen && reviewItem}
-    <div class="review-overlay" role="dialog" aria-modal="true" aria-label="Capture review">
+    <div bind:this={reviewOverlayEl} class="review-overlay" role="dialog" aria-modal="true" aria-label="Capture review">
       <div class="review-stage">
         {#if reviewItem.type === 'photo'}
           <img src={reviewItem.url} alt="Captured preview" />
@@ -1597,7 +1868,7 @@
         {/if}
       </div>
       <div class="review-bar">
-        <button class="flat-btn" style="padding:0 18px;" type="button" onclick={() => (reviewOpen = false)}>Retake</button>
+        <button bind:this={reviewRetakeBtn} class="flat-btn" style="padding:0 18px;" type="button" onclick={() => (reviewOpen = false)}>Retake</button>
         <button class="flat-btn solid" style="padding:0 20px;" type="button" onclick={() => downloadCapture(reviewItem)}>Download</button>
         {#if typeof navigator.share === 'function'}
           <button class="flat-btn" style="padding:0 18px;" type="button" onclick={() => shareCapture(reviewItem)}>Share</button>

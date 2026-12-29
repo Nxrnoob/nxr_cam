@@ -72,14 +72,26 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    let next: number | null = null
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      value = snap(value + step)
-      onChange?.(value)
+      next = snap(value + step)
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-      e.preventDefault()
-      value = snap(value - step)
-      onChange?.(value)
+      next = snap(value - step)
+    } else if (e.key === 'PageUp') {
+      next = snap(value + step * 10)
+    } else if (e.key === 'PageDown') {
+      next = snap(value - step * 10)
+    } else if (e.key === 'Home') {
+      next = snap(min)
+    } else if (e.key === 'End') {
+      next = snap(max)
+    }
+    if (next === null) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (next !== value) {
+      value = next
+      onChange?.(next)
     }
   }
 </script>
@@ -109,6 +121,7 @@
     aria-valuemin={min}
     aria-valuemax={max}
     aria-valuenow={value}
+    aria-valuetext={formatValue(value)}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
@@ -223,5 +236,20 @@
 
   .dragging .range-thumb {
     transform: translateX(-50%) scaleY(1.25);
+  }
+
+  @media (pointer: coarse), (max-width: 640px), (max-height: 500px) and (orientation: landscape) {
+    .range-track {
+      height: 44px;
+    }
+
+    .range-tag {
+      min-width: 44px;
+      min-height: 44px;
+      padding: 0 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
   }
 </style>

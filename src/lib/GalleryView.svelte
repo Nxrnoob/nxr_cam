@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte'
   import {
     getGalleryItems,
     removeGalleryItem,
@@ -16,6 +17,37 @@
 
   let selected: GalleryItem | null = $state(null)
   let confirmClear = $state(false)
+  let overlayEl: HTMLDivElement | null = $state(null)
+  let closeBtnEl: HTMLButtonElement | null = $state(null)
+  let backBtnEl: HTMLButtonElement | null = $state(null)
+  let prevFocus: HTMLElement | null = null
+  let wasOpen = false
+
+  $effect(() => {
+    const isOpen = open
+    if (isOpen && !wasOpen) {
+      prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      void tick().then(() => closeBtnEl?.focus())
+    } else if (!isOpen && wasOpen) {
+      selected = null
+      confirmClear = false
+      if (prevFocus && prevFocus.isConnected) {
+        prevFocus.focus()
+      }
+      prevFocus = null
+    }
+    wasOpen = isOpen
+  })
+
+  function openItem(item: GalleryItem) {
+    selected = item
+    void tick().then(() => backBtnEl?.focus())
+  }
+
+  function closeItem() {
+    selected = null
+    void tick().then(() => closeBtnEl?.focus())
+  }
 
   function deleteItem(id: string) {
     removeGalleryItem(id)
@@ -57,11 +89,29 @@
     if (!open) return
     if (e.key === 'Escape') {
       if (selected) {
-        selected = null
+        closeItem()
         e.preventDefault()
       } else {
         onClose()
         e.preventDefault()
+      }
+      return
+    }
+    if (e.key === 'Tab' && overlayEl) {
+      const focusables = Array.from(
+        overlayEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], video[controls], [tabindex]:not([tabindex="-1"])'
+        )
+      )
+      if (focusables.length === 0) return
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault()
+        first.focus()
       }
     }
   }
@@ -74,9 +124,9 @@
 <svelte:window onkeydown={handleKeydown} />
 
 {#if open}
-  <div class="gal-overlay" role="dialog" aria-modal="true" aria-label="Captures">
+  <div bind:this={overlayEl} class="gal-overlay" role="dialog" aria-modal="true" aria-label="Captures">
     <header class="gal-bar">
-      <button class="gal-icon" type="button" onclick={onClose} aria-label="Close">
+      <button bind:this={closeBtnEl} class="gal-icon" type="button" onclick={onClose} aria-label="Close">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <polyline points="15 18 9 12 15 6" />
         </svg>
@@ -84,7 +134,12 @@
       <span class="gal-title">Captures</span>
       <span class="gal-count">{String(getGalleryItems().length).padStart(2, '0')}</span>
       {#if getGalleryItems().length > 0}
-        <button class="gal-btn" type="button" onclick={handleClear}>
+        <button
+          class="gal-btn"
+          type="button"
+          onclick={handleClear}
+          aria-label={confirmClear ? 'Confirm clear all captures' : 'Clear all captures'}
+        >
           {confirmClear ? 'Confirm' : 'Clear'}
         </button>
       {/if}
@@ -111,7 +166,7 @@
           <span class="mono">{formatTime(selected.timestamp)}</span>
         </div>
         <div class="gal-actions">
-          <button class="gal-btn" type="button" onclick={() => (selected = null)}>Back</button>
+          <button bind:this={backBtnEl} class="gal-btn" type="button" onclick={closeItem}>Back</button>
           <button class="gal-btn danger" type="button" onclick={() => deleteItem(selected!.id)}>Delete</button>
           <button class="gal-btn solid" type="button" onclick={() => downloadItem(selected!)}>Download</button>
           {#if typeof navigator.share === 'function'}
@@ -131,7 +186,7 @@
             <button
               class="gal-cell"
               type="button"
-              onclick={() => (selected = item)}
+              onclick={() => openItem(item)}
               aria-label="View {item.filename}"
             >
               {#if item.type === 'photo'}
@@ -165,8 +220,8 @@
     display: flex;
     align-items: center;
     gap: 14px;
-    height: 48px;
-    padding: 0 16px;
+    height: calc(48px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
     border-bottom: 1px solid var(--rule);
     flex-shrink: 0;
   }
@@ -226,14 +281,14 @@
   }
 
   .gal-btn.danger {
-    color: var(--signal);
-    border-color: var(--signal);
+    color: var(--signal-text);
+    border-color: var(--signal-border);
   }
 
   .gal-grid {
     flex: 1;
     overflow-y: auto;
-    padding: 16px;
+    padding: 16px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
     gap: 10px;
@@ -334,16 +389,36 @@
 
   .gal-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: center;
     gap: 8px;
-    padding: 12px 16px;
+    padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
     border-top: 1px solid var(--rule);
+  }
+
+  @media (pointer: coarse), (max-width: 640px), (max-height: 500px) and (orientation: landscape) {
+    .gal-bar {
+      height: calc(56px + env(safe-area-inset-top));
+    }
+
+    .gal-icon {
+      width: 44px;
+      height: 44px;
+    }
+
+    .gal-btn {
+      min-width: 44px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
   }
 
   @media (max-width: 640px) {
     .gal-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      padding: 10px;
+      padding: 10px max(10px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
     }
   }
 </style>

@@ -3,49 +3,86 @@ function isMobileDevice(): boolean {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
 }
 
-/**
- * Picks a hardware-accelerated codec first.
- * VP9 is intentionally deprioritized on mobile because most Android phones fall back
- * to software CPU VP9 encoding, turning recordings into a choppy slideshow.
- */
-export function pickVideoMime(hasAudio: boolean): string {
+function buildCodecCandidates(hasAudio: boolean, width = 1280, height = 720): string[] {
   const mobile = isMobileDevice()
-  const options = hasAudio
-    ? mobile
+  const pixels = Math.max(width * height, 640 * 480)
+  const is4k = pixels >= 3840 * 2160 || width >= 3000
+  const is1080 = !is4k && (pixels >= 1920 * 1080 || width >= 1600)
+
+  // Resolution-appropriate hardware profiles (never lead with L3.0 avc1.42E01E which caps at 480p30!)
+  const hwProfiles = is4k
+    ? [
+        'hvc1.1.6.L150.B0',
+        'avc1.640033', // H.264 High L5.1 (4K)
+        'avc1.640032', // H.264 High L5.0
+        'avc1.64002A', // H.264 High L4.2
+        'avc1.640028', // H.264 High L4.0
+        'avc1.4D0028', // H.264 Main L4.0
+        'avc1.42E01F', // H.264 Baseline L3.1
+      ]
+    : is1080
       ? [
-          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'hvc1.1.6.L120.B0',
+          'avc1.64002A', // H.264 High L4.2 (1080p60)
+          'avc1.640028', // H.264 High L4.0 (1080p30)
+          'avc1.4D0028', // H.264 Main L4.0
+          'avc1.42E01F', // H.264 Baseline L3.1
+        ]
+      : [
+          'avc1.64001F', // H.264 High L3.1 (720p30)
+          'avc1.4D001F', // H.264 Main L3.1
+          'avc1.42E01F', // H.264 Baseline L3.1
+        ]
+
+  if (hasAudio) {
+    const mp4Hw = hwProfiles.map((c) => `video/mp4;codecs=${c},mp4a.40.2`)
+    return mobile
+      ? [
+          ...mp4Hw,
           'video/mp4;codecs=h264,aac',
+          'video/webm;codecs=h264,opus',
+          'video/mp4',
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm',
+        ]
+      : [
+          ...mp4Hw,
+          'video/webm;codecs=vp9,opus',
           'video/webm;codecs=h264,opus',
           'video/webm;codecs=vp8,opus',
           'video/mp4',
-          'video/webm;codecs=vp9,opus',
           'video/webm',
         ]
-      : [
-          'video/webm;codecs=vp9,opus',
-          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-          'video/webm;codecs=vp8,opus',
-          'video/mp4',
-          'video/webm',
-        ]
-    : mobile
-      ? [
-          'video/mp4;codecs=avc1.42E01E',
-          'video/mp4;codecs=h264',
-          'video/webm;codecs=h264',
-          'video/webm;codecs=vp8',
-          'video/mp4',
-          'video/webm;codecs=vp9',
-          'video/webm',
-        ]
-      : [
-          'video/webm;codecs=vp9',
-          'video/mp4;codecs=avc1.42E01E',
-          'video/webm;codecs=vp8',
-          'video/mp4',
-          'video/webm',
-        ]
+  }
 
+  const mp4Hw = hwProfiles.map((c) => `video/mp4;codecs=${c}`)
+  return mobile
+    ? [
+        ...mp4Hw,
+        'video/mp4;codecs=h264',
+        'video/webm;codecs=h264',
+        'video/mp4',
+        'video/webm;codecs=vp8',
+        'video/webm;codecs=vp9',
+        'video/webm',
+      ]
+    : [
+        ...mp4Hw,
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=h264',
+        'video/webm;codecs=vp8',
+        'video/mp4',
+        'video/webm',
+      ]
+}
+
+/**
+ * Picks a resolution-appropriate hardware-accelerated codec first.
+ * VP9 is deprioritized on mobile because many Android phones fall back to CPU VP9 encoding.
+ */
+export function pickVideoMime(hasAudio: boolean, width = 1280, height = 720): string {
+  const options = buildCodecCandidates(hasAudio, width, height)
   for (const candidate of options) {
     if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(candidate)) {
       return candidate
@@ -54,19 +91,33 @@ export function pickVideoMime(hasAudio: boolean): string {
   return ''
 }
 
-function estimateVideoBitrate(width: number, height: number, fps: number): number {
+function estimateVideoBitrate(
+  width: number,
+  height: number,
+  fps: number,
+  quality = 0.94
+): number {
   const pixels = Math.max(width * height, 640 * 480)
+  const fpsScale = fps >= 50 ? 1.4 : fps >= 45 ? 1.2 : 1.0
+  // Gentle quality-tier factor (0.5 -> ~0.78x, 0.94 -> ~1.0x, 1.0 -> ~1.05x)
+  const qScale = Math.max(0.7, Math.min(1.1, 0.52 + quality * 0.52))
+
+  let baseMbps: number
   if (isMobileDevice()) {
-    // Keep mobile hardware encoders well below thermal/queue throttle ceilings
-    if (pixels >= 1920 * 1080) return 2_800_000
-    if (pixels >= 1280 * 720) return 1_800_000
-    return 1_200_000
+    if (pixels >= 7_000_000) baseMbps = 19_000_000      // 4K30 ~16–22 Mbps
+    else if (pixels >= 3_500_000) baseMbps = 13_000_000 // 1440p30
+    else if (pixels >= 1_900_000) baseMbps = 9_000_000  // 1080p30 ~8–10 Mbps
+    else if (pixels >= 850_000) baseMbps = 4_500_000    // 720p30 ~4–5 Mbps
+    else baseMbps = 2_400_000
+  } else {
+    if (pixels >= 7_000_000) baseMbps = 22_000_000
+    else if (pixels >= 3_500_000) baseMbps = 15_000_000
+    else if (pixels >= 1_900_000) baseMbps = 10_000_000
+    else if (pixels >= 850_000) baseMbps = 5_500_000
+    else baseMbps = 3_000_000
   }
-  const scale = fps >= 50 ? 1.35 : 1.0
-  if (pixels >= 3840 * 2160) return Math.round(14_000_000 * scale)
-  if (pixels >= 1920 * 1080) return Math.round(8_000_000 * scale)
-  if (pixels >= 1280 * 720) return Math.round(5_000_000 * scale)
-  return Math.round(3_000_000 * scale)
+
+  return Math.round(baseMbps * fpsScale * qScale)
 }
 
 export interface VideoRecorderResult {
@@ -124,12 +175,16 @@ export class VideoRecorderController {
     width: number
     height: number
     onStop: (result: VideoRecorderResult | null) => void
+    /** Optional raw camera video track to bypass canvas captureStream when pipeline is neutral */
+    directVideoTrack?: MediaStreamTrack | null
+    /** Optional quality tier (0.5..1.0) to scale bitrate cleanly */
+    quality?: number
   }): boolean {
     if (this.active) return false
 
     const liveAudio =
       options.audioTrack && options.audioTrack.readyState === 'live' ? options.audioTrack : null
-    const mime = pickVideoMime(Boolean(liveAudio))
+    const mime = pickVideoMime(Boolean(liveAudio), options.width, options.height)
     if (!mime) return false
 
     this.mimeType = mime
@@ -139,10 +194,24 @@ export class VideoRecorderController {
 
     const maxFps = isMobileDevice() ? 30 : 60
     const safeFps = Math.max(24, Math.min(maxFps, Math.round(options.fps || 30)))
-    const captured = options.canvas.captureStream(safeFps)
-    this.canvasStream = captured
 
-    const tracks: MediaStreamTrack[] = [...captured.getVideoTracks()]
+    const liveDirect =
+      options.directVideoTrack && options.directVideoTrack.readyState === 'live'
+        ? options.directVideoTrack
+        : null
+
+    let videoTracks: MediaStreamTrack[]
+    if (liveDirect) {
+      // Do NOT store in canvasStream so stopping recording never kills the live camera track
+      this.canvasStream = null
+      videoTracks = [liveDirect]
+    } else {
+      const captured = options.canvas.captureStream(safeFps)
+      this.canvasStream = captured
+      videoTracks = captured.getVideoTracks()
+    }
+
+    const tracks: MediaStreamTrack[] = [...videoTracks]
     if (liveAudio) tracks.push(liveAudio)
     const combined = new MediaStream(tracks)
 
@@ -150,7 +219,12 @@ export class VideoRecorderController {
     try {
       recorder = new MediaRecorder(combined, {
         mimeType: mime,
-        videoBitsPerSecond: estimateVideoBitrate(options.width, options.height, safeFps),
+        videoBitsPerSecond: estimateVideoBitrate(
+          options.width,
+          options.height,
+          safeFps,
+          options.quality
+        ),
       })
     } catch {
       try {

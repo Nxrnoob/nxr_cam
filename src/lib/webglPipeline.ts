@@ -13,15 +13,16 @@ void main() {
 `
 
 // Pass 1: Motion-adaptive temporal denoise in sRGB space (ping-pong history buffer)
+// Textures stay unflipped (top-at-t=0) across all FBO passes to avoid UNPACK_FLIP_Y_WEBGL.
 const DENOISE_FRAG_SRC = `#version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 out vec4 fragColor;
 
 uniform sampler2D u_current;
 uniform sampler2D u_history;
-uniform vec2 u_texel;
-uniform float u_strength; // 0..1
+uniform highp vec2 u_texel;
+uniform mediump float u_strength; // 0..1
 uniform int u_hasHistory;
 
 void main() {
@@ -58,13 +59,13 @@ void main() {
 
 // Pass 2: FidelityFX-inspired 5-tap Contrast-Adaptive Sharpening (CAS)
 const CAS_FRAG_SRC = `#version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 out vec4 fragColor;
 
 uniform sampler2D u_image;
-uniform vec2 u_texel;
-uniform float u_sharpness; // 0..1
+uniform highp vec2 u_texel;
+uniform mediump float u_sharpness; // 0..1
 
 void main() {
   vec3 e = texture(u_image, v_uv).rgb;
@@ -93,10 +94,57 @@ void main() {
 }
 `
 
+// Quarter-res halation highlight extract (runs at 1/16th pixel count of full-res 4K)
+const HALATION_EXTRACT_FRAG_SRC = `#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_image;
+uniform highp vec2 u_texel;
+
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+  // 4-tap box downsample prevents highlight sparkle aliasing
+  vec2 d = u_texel;
+  vec3 c = texture(u_image, clamp(v_uv + vec2(-d.x, -d.y), 0.0, 1.0)).rgb;
+  c += texture(u_image, clamp(v_uv + vec2( d.x, -d.y), 0.0, 1.0)).rgb;
+  c += texture(u_image, clamp(v_uv + vec2(-d.x,  d.y), 0.0, 1.0)).rgb;
+  c += texture(u_image, clamp(v_uv + vec2( d.x,  d.y), 0.0, 1.0)).rgb;
+  c *= 0.25;
+
+  float l = dot(c, LUMA709);
+  float bright = smoothstep(0.68, 0.98, l);
+  fragColor = vec4(c * bright, 1.0);
+}
+`
+
+// Separable 5-tap blur at quarter resolution for smooth film emulsion halation
+const HALATION_BLUR_FRAG_SRC = `#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_image;
+uniform highp vec2 u_dir;
+
+void main() {
+  vec3 sum = texture(u_image, v_uv).rgb * 0.2941;
+  vec2 o1 = u_dir * 1.3333;
+  vec2 o2 = u_dir * 3.1;
+  sum += texture(u_image, clamp(v_uv + o1, 0.0, 1.0)).rgb * 0.2588;
+  sum += texture(u_image, clamp(v_uv - o1, 0.0, 1.0)).rgb * 0.2588;
+  sum += texture(u_image, clamp(v_uv + o2, 0.0, 1.0)).rgb * 0.0941;
+  sum += texture(u_image, clamp(v_uv - o2, 0.0, 1.0)).rgb * 0.0941;
+  fragColor = vec4(sum, 1.0);
+}
+`
+
 // Burst accumulation pass: motion-rejected linear-light running average
 const BURST_FRAG_SRC = `#version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 out vec4 fragColor;
 
 uniform sampler2D u_curr;
@@ -135,8 +183,8 @@ void main() {
 
 // Convert linear accumulation buffer back to sRGB for CAS + Grading
 const LINEAR_TO_SRGB_FRAG_SRC = `#version 300 es
-precision highp float;
-in vec2 v_uv;
+precision mediump float;
+in highp vec2 v_uv;
 out vec4 fragColor;
 uniform sampler2D u_image;
 
@@ -154,43 +202,48 @@ void main() {
 }
 `
 
-// Pass 3: Single-pass 3D LUT + Linear-light film grading + organic grain + halation + vignette + split compare
+// Pass 3: Single-pass pre-LUT linear WB/exposure + 4-tap tetrahedral 3D LUT +
+// subtractive CMY film saturation + quarter-res halation + organic grain + VHS physics + stamp.
+// Flips Y inside UV math once at screen output (zero UNPACK_FLIP_Y_WEBGL!).
 const GRADE_FRAG_SRC = `#version 300 es
-precision highp float;
+precision mediump float;
 precision highp sampler3D;
 
-in vec2 v_uv;
+in highp vec2 v_uv;
 out vec4 fragColor;
 
-uniform sampler2D u_image;     // denoised + sharpened image
-uniform sampler2D u_raw;       // raw camera frame (for split-compare A/B)
-uniform sampler3D u_lut;       // native 3D LUT texture
-uniform sampler2D u_stamp;     // optional burn-in date/timecode/camcorder overlay
+uniform sampler2D u_image;        // denoised + sharpened image (top-at-t=0)
+uniform sampler2D u_raw;          // raw camera frame for split compare (top-at-t=0)
+uniform sampler3D u_lut;          // native 3D LUT texture (x=R, y=G, z=B)
+uniform sampler2D u_stamp;        // optional burn-in overlay canvas (top-at-t=0)
+uniform sampler2D u_halationTex;  // quarter-res blurred highlight buffer (top-at-t=0)
 
 uniform int u_useLut;
 uniform int u_stampEnabled;
-uniform float u_lutSize;
-uniform float u_lutIntensity;
+uniform highp float u_lutSize;
+uniform mediump float u_lutIntensity;
+uniform int u_needsPreLinear;
+uniform int u_needsPostLinear;
 
-uniform vec2 u_resolution;
-uniform float u_time;
+uniform highp vec2 u_resolution;
+uniform highp float u_time;
 uniform int u_mirror;
-uniform float u_zoom; // >= 1.0 digital zoom fallback when lens has no hardware zoom
+uniform highp float u_zoom; // >= 1.0 digital zoom fallback
 
 uniform int u_splitEnabled;
-uniform float u_splitPos;
+uniform highp float u_splitPos;
 
-uniform float u_exposure;      // EV stops
-uniform float u_contrast;      // -0.5..0.5
-uniform float u_shadows;       // -0.25..0.25
-uniform float u_highlights;    // -0.5..0.5
-uniform float u_saturation;    // -1..1
-uniform float u_temperature;   // -1..1
-uniform float u_tint;          // -1..1
-uniform float u_grain;         // 0..1
-uniform float u_grainSize;     // px cell size
-uniform float u_halation;      // 0..1
-uniform float u_vignette;      // 0..1
+uniform mediump float u_exposure;      // EV stops
+uniform mediump float u_contrast;      // -0.5..0.5
+uniform mediump float u_shadows;       // -0.25..0.25
+uniform mediump float u_highlights;    // -0.5..0.5
+uniform mediump float u_saturation;    // -1..1
+uniform mediump float u_temperature;   // -1..1
+uniform mediump float u_tint;          // -1..1
+uniform mediump float u_grain;         // 0..1
+uniform highp float u_grainSize;       // px cell size
+uniform mediump float u_halation;      // 0..1
+uniform mediump float u_vignette;      // 0..1
 uniform int u_vhsEffect;
 
 const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
@@ -212,139 +265,215 @@ vec3 linearToSrgb(vec3 c) {
   );
 }
 
-// Inigo Quilez 2D -> 1D hash (no periodic grid artifacts)
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
+// Inigo Quilez 2D -> 1D hash (highp to avoid periodic artifacts at 4K)
+highp float hash12(highp vec2 p) {
+  highp vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
 }
 
-float vnoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  float a = hash12(i);
-  float b = hash12(i + vec2(1.0, 0.0));
-  float c = hash12(i + vec2(0.0, 1.0));
-  float d = hash12(i + vec2(1.0, 1.0));
-  vec2 u = f * f * (3.0 - 2.0 * f);
+highp float vnoise(highp vec2 p) {
+  highp vec2 i = floor(p);
+  highp vec2 f = fract(p);
+  highp float a = hash12(i);
+  highp float b = hash12(i + vec2(1.0, 0.0));
+  highp float c = hash12(i + vec2(0.0, 1.0));
+  highp float d = hash12(i + vec2(1.0, 1.0));
+  highp vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-vec3 sampleLut(vec3 rgb) {
-  float s = max(u_lutSize, 2.0);
-  vec3 coord = clamp(rgb, 0.0, 1.0) * ((s - 1.0) / s) + (0.5 / s);
-  return texture(u_lut, coord).rgb;
+// Exact 4-tap tetrahedral 3D LUT interpolation (sharper skin tones & smoother gradients vs trilinear)
+vec3 sampleLutTetrahedral(vec3 rgb) {
+  highp float maxIdx = max(u_lutSize - 1.0, 1.0);
+  int maxI = int(maxIdx);
+  highp vec3 scaled = clamp(rgb, 0.0, 1.0) * maxIdx;
+  ivec3 p0 = ivec3(floor(scaled));
+  ivec3 p1 = min(p0 + 1, ivec3(maxI));
+  vec3 f = vec3(scaled - vec3(p0));
+
+  vec3 c000 = texelFetch(u_lut, p0, 0).rgb;
+  vec3 c111 = texelFetch(u_lut, p1, 0).rgb;
+  vec3 c1;
+  vec3 c2;
+
+  if (f.r > f.g) {
+    if (f.g > f.b) {
+      c1 = texelFetch(u_lut, ivec3(p1.x, p0.y, p0.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p1.x, p1.y, p0.z), 0).rgb;
+      return c000 + f.r * (c1 - c000) + f.g * (c2 - c1) + f.b * (c111 - c2);
+    } else if (f.r > f.b) {
+      c1 = texelFetch(u_lut, ivec3(p1.x, p0.y, p0.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p1.x, p0.y, p1.z), 0).rgb;
+      return c000 + f.r * (c1 - c000) + f.b * (c2 - c1) + f.g * (c111 - c2);
+    } else {
+      c1 = texelFetch(u_lut, ivec3(p0.x, p0.y, p1.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p1.x, p0.y, p1.z), 0).rgb;
+      return c000 + f.b * (c1 - c000) + f.r * (c2 - c1) + f.g * (c111 - c2);
+    }
+  } else {
+    if (f.b > f.g) {
+      c1 = texelFetch(u_lut, ivec3(p0.x, p0.y, p1.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p0.x, p1.y, p1.z), 0).rgb;
+      return c000 + f.b * (c1 - c000) + f.g * (c2 - c1) + f.r * (c111 - c2);
+    } else if (f.b > f.r) {
+      c1 = texelFetch(u_lut, ivec3(p0.x, p1.y, p0.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p0.x, p1.y, p1.z), 0).rgb;
+      return c000 + f.g * (c1 - c000) + f.b * (c2 - c1) + f.r * (c111 - c2);
+    } else {
+      c1 = texelFetch(u_lut, ivec3(p0.x, p1.y, p0.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p1.x, p1.y, p0.z), 0).rgb;
+      return c000 + f.g * (c1 - c000) + f.r * (c2 - c1) + f.b * (c111 - c2);
+    }
+  }
 }
 
-vec3 applyHalation(vec2 uv, vec3 baseColor) {
-  vec2 texel = 1.0 / max(u_resolution, vec2(1.0));
-  float r = 4.5 + u_halation * 7.5;
-  vec3 glow = vec3(0.0);
+// Authentic VHS composite signal: sharp Y luma + delayed/smeared YIQ chroma + bottom-3% head switch
+vec3 sampleVhsComposite(highp vec2 uv, highp float screenY) {
+  highp float invW = 1.0 / max(u_resolution.x, 1.0);
+  highp vec2 sampleUv = uv;
 
-  vec2 offsets[8] = vec2[8](
-    vec2( 1.0,  0.0), vec2(-1.0,  0.0),
-    vec2( 0.0,  1.0), vec2( 0.0, -1.0),
-    vec2( 0.707,  0.707), vec2(-0.707,  0.707),
-    vec2( 0.707, -0.707), vec2(-0.707, -0.707)
+  // Bottom-3.2% head-switching wobble
+  if (screenY < 0.032) {
+    highp float band = 1.0 - screenY / 0.032;
+    highp float lineSeed = floor(screenY * u_resolution.y * 0.5) + floor(u_time * 30.0) * 13.7;
+    highp float jitter = (hash12(vec2(lineSeed, 7.3)) - 0.5) * 0.022 * band * band;
+    sampleUv.x = clamp(sampleUv.x + jitter, 0.0, 1.0);
+  }
+
+  vec3 base = texture(u_image, sampleUv).rgb;
+  // Preserve full-bandwidth luma Y
+  float Y = dot(base, vec3(0.299, 0.587, 0.114));
+
+  // NTSC/VHS low-bandwidth chroma (Y/C delay of ~1.5px + horizontal smear)
+  highp float ycDelay = invW * 1.5;
+  highp float smear = invW * 3.5;
+  vec3 c0 = texture(u_image, clamp(sampleUv + vec2(ycDelay, 0.0), 0.0, 1.0)).rgb;
+  vec3 c1 = texture(u_image, clamp(sampleUv + vec2(ycDelay - smear, 0.0), 0.0, 1.0)).rgb;
+  vec3 c2 = texture(u_image, clamp(sampleUv + vec2(ycDelay + smear, 0.0), 0.0, 1.0)).rgb;
+  vec3 cAvg = c0 * 0.5 + (c1 + c2) * 0.25;
+
+  float I = dot(cAvg, vec3(0.5959, -0.2744, -0.3216));
+  float Q = dot(cAvg, vec3(0.2115, -0.5226,  0.3111));
+
+  vec3 outRgb = vec3(
+    Y + 0.9563 * I + 0.6210 * Q,
+    Y - 0.2721 * I - 0.6474 * Q,
+    Y - 1.1070 * I + 1.7046 * Q
   );
 
-  for (int i = 0; i < 8; i++) {
-    vec3 s = texture(u_image, clamp(uv + offsets[i] * texel * r, 0.0, 1.0)).rgb;
-    float l = dot(s, LUMA709);
-    float bright = smoothstep(0.72, 1.0, l);
-    glow += s * bright;
+  // Subtle head-switch static right on the bottom 1.6% edge only
+  if (screenY < 0.016) {
+    highp float snowMask = (1.0 - screenY / 0.016) * 0.18;
+    highp float snow = hash12(vec2(sampleUv.x * 240.0 + u_time * 91.0, screenY * u_resolution.y)) - 0.5;
+    outRgb += snow * snowMask;
   }
-  glow /= 8.0;
-  // Warm red-orange emulsion bounce typical of remjet-free film
-  vec3 tinted = glow * vec3(1.25, 0.48, 0.22);
-  return 1.0 - (1.0 - baseColor) * (1.0 - clamp(tinted * u_halation * 0.65, 0.0, 1.0));
+  return clamp(outRgb, 0.0, 1.0);
 }
 
 void main() {
-  // Screen-space X decides split before mirroring so divider matches mouse drag cleanly
+  // Unflipped screen UV: v_uv.y = 1.0 is screen top, maps to texture t = 0.0 (top-at-t=0)
+  highp vec2 screenUv = vec2(v_uv.x, 1.0 - v_uv.y);
+
+  // Screen-space X decides split before mirroring so divider matches drag cleanly
   if (u_splitEnabled == 1) {
-    float px = 1.0 / max(u_resolution.x, 1.0);
+    highp float px = 1.0 / max(u_resolution.x, 1.0);
     if (abs(v_uv.x - u_splitPos) < px * 0.75) {
       fragColor = vec4(0.92, 0.91, 0.89, 1.0);
       return;
     }
     if (v_uv.x < u_splitPos) {
-      vec2 rawUv = u_mirror == 1 ? vec2(1.0 - v_uv.x, v_uv.y) : v_uv;
+      highp vec2 rawUv = u_mirror == 1 ? vec2(1.0 - v_uv.x, screenUv.y) : screenUv;
       rawUv = (rawUv - 0.5) / max(u_zoom, 1.0) + 0.5;
       fragColor = vec4(texture(u_raw, clamp(rawUv, 0.0, 1.0)).rgb, 1.0);
       return;
     }
   }
 
-  vec2 uv = u_mirror == 1 ? vec2(1.0 - v_uv.x, v_uv.y) : v_uv;
+  highp vec2 uv = u_mirror == 1 ? vec2(1.0 - v_uv.x, screenUv.y) : screenUv;
   uv = clamp((uv - 0.5) / max(u_zoom, 1.0) + 0.5, 0.0, 1.0);
-  vec3 color = texture(u_image, uv).rgb;
 
-  // Optional retro VHS FX (resolution-independent pixel coordinates)
-  if (u_vhsEffect == 1) {
-    float ab = 2.5 / max(u_resolution.x, 1.0);
-    color.r = texture(u_image, clamp(uv + vec2(ab, 0.0), 0.0, 1.0)).r;
-    color.b = texture(u_image, clamp(uv - vec2(ab, 0.0), 0.0, 1.0)).b;
-    float pxY = uv.y * u_resolution.y;
-    color -= sin(pxY * 1.570796) * 0.04;
-    float tracking = step(0.985, fract(uv.y * 5.0 + u_time * 0.35));
-    color += tracking * 0.08;
-  }
+  vec3 color = u_vhsEffect == 1 ? sampleVhsComposite(uv, v_uv.y) : texture(u_image, uv).rgb;
 
-  // Halation (subtle highlight bloom before LUT so the film curve shapes it naturally)
+  // Quarter-res pre-blurred halation (single texture fetch at full output res!)
   if (u_halation > 0.005) {
-    color = applyHalation(uv, color);
+    vec3 glow = texture(u_halationTex, uv).rgb;
+    // Warm red-orange emulsion bounce typical of remjet-free cinema stock
+    vec3 tinted = glow * vec3(1.25, 0.45, 0.18);
+    color = 1.0 - (1.0 - color) * (1.0 - clamp(tinted * u_halation * 0.72, 0.0, 1.0));
   }
 
-  // Native WebGL2 3D LUT with hardware trilinear filtering
+  // Physical pre-LUT order: linear exposure + linear RGB-gain WB/tint BEFORE the 3D LUT
+  if (u_needsPreLinear == 1) {
+    vec3 linPre = srgbToLinear(clamp(color, 0.0, 1.0));
+    if (abs(u_exposure) > 0.001) {
+      linPre *= exp2(u_exposure);
+    }
+    if (abs(u_temperature) > 0.001 || abs(u_tint) > 0.001) {
+      vec3 wbGain = vec3(
+        1.0 + u_temperature * 0.28 + u_tint * 0.10,
+        1.0 - u_tint * 0.18,
+        1.0 - u_temperature * 0.28 + u_tint * 0.10
+      );
+      wbGain = max(wbGain, vec3(0.2));
+      float wbNorm = 1.0 / max(dot(wbGain, LUMA709), 0.1);
+      linPre *= wbGain * wbNorm;
+    }
+    color = linearToSrgb(linPre);
+  }
+
+  // Exact 4-tap tetrahedral 3D LUT lookup with clamped blend intensity
   if (u_useLut == 1 && u_lutIntensity > 0.001) {
-    vec3 lutColor = sampleLut(color);
-    color = mix(color, lutColor, u_lutIntensity);
+    vec3 lutColor = sampleLutTetrahedral(color);
+    float lutAmt = clamp(u_lutIntensity, 0.0, 1.5);
+    color = clamp(mix(color, lutColor, lutAmt), 0.0, 1.0);
   }
 
-  // Linear-light tonal grading
-  vec3 lin = srgbToLinear(clamp(color, 0.0, 1.0));
+  // Post-LUT tonal grading + subtractive CMY film-density saturation (skip pow() when neutral)
+  vec3 srgb = color;
+  if (u_needsPostLinear == 1) {
+    vec3 lin = srgbToLinear(clamp(color, 0.0, 1.0));
 
-  if (abs(u_exposure) > 0.001) {
-    lin *= exp2(u_exposure);
-  }
-
-  if (abs(u_contrast) > 0.001) {
-    float factor = u_contrast > 0.0 ? (1.0 + u_contrast * 1.5) : (1.0 / (1.0 - u_contrast * 1.5));
-    lin = max(vec3(0.0), (lin - 0.2140) * factor + 0.2140);
-  }
-
-  if (abs(u_shadows) > 0.001 || abs(u_highlights) > 0.001) {
-    float lumaTone = clamp(dot(lin, LUMA709), 0.0, 1.0);
-    if (abs(u_shadows) > 0.001) {
-      float sMask = smoothstep(0.5, 0.0, lumaTone);
-      lin += vec3(u_shadows) * sMask;
+    if (abs(u_contrast) > 0.001) {
+      float factor = u_contrast > 0.0 ? (1.0 + u_contrast * 1.5) : (1.0 / (1.0 - u_contrast * 1.5));
+      lin = max(vec3(0.0), (lin - 0.18) * factor + 0.18);
     }
-    if (abs(u_highlights) > 0.001) {
-      float hMask = pow(lumaTone, 2.2);
-      lin += vec3(u_highlights) * hMask;
+
+    if (abs(u_shadows) > 0.001 || abs(u_highlights) > 0.001) {
+      float lumaTone = clamp(dot(lin, LUMA709), 0.0, 1.0);
+      if (abs(u_shadows) > 0.001) {
+        float sMask = smoothstep(0.5, 0.0, lumaTone);
+        lin += vec3(u_shadows) * sMask;
+      }
+      if (abs(u_highlights) > 0.001) {
+        float hMask = lumaTone * lumaTone;
+        lin += vec3(u_highlights) * hMask;
+      }
+      lin = max(lin, vec3(0.0));
     }
-    lin = max(lin, vec3(0.0));
-  }
 
-  if (abs(u_saturation) > 0.001) {
-    float luma = dot(lin, LUMA709);
-    lin = max(vec3(0.0), mix(vec3(luma), lin, 1.0 + u_saturation));
-  }
+    if (abs(u_saturation) > 0.001) {
+      float luma = dot(lin, LUMA709);
+      if (u_saturation > 0.0) {
+        // Subtractive CMY film-density saturation: richer dyes deepen slightly instead of clipping neon
+        float maxC = max(lin.r, max(lin.g, lin.b));
+        float minC = min(lin.r, min(lin.g, lin.b));
+        float chroma = max(maxC - minC, 0.0);
+        vec3 sat = max(vec3(0.0), mix(vec3(luma), lin, 1.0 + u_saturation * 1.15));
+        float density = max(1.0 - u_saturation * chroma * 0.28, 0.65);
+        lin = max(vec3(0.0), sat * density);
+      } else {
+        lin = max(vec3(0.0), mix(vec3(luma), lin, 1.0 + u_saturation));
+      }
+    }
 
-  vec3 srgb = linearToSrgb(lin);
-
-  // White balance temperature & tint
-  if (abs(u_temperature) > 0.001 || abs(u_tint) > 0.001) {
-    srgb.r = clamp(srgb.r + u_temperature * 0.075 + u_tint * 0.03, 0.0, 1.0);
-    srgb.g = clamp(srgb.g + u_temperature * 0.015 - u_tint * 0.045, 0.0, 1.0);
-    srgb.b = clamp(srgb.b - u_temperature * 0.075 + u_tint * 0.03, 0.0, 1.0);
+    srgb = linearToSrgb(lin);
   }
 
   // Aspect-corrected vignette
   if (u_vignette > 0.005) {
-    vec2 center = v_uv - 0.5;
-    float aspect = u_resolution.x / max(u_resolution.y, 1.0);
+    highp vec2 center = v_uv - 0.5;
+    highp float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     center.x *= aspect > 1.0 ? 1.0 : aspect;
     center.y *= aspect > 1.0 ? 1.0 / aspect : 1.0;
     float dist = dot(center, center);
@@ -354,15 +483,15 @@ void main() {
 
   // Resolution-independent, density-weighted film grain (luma-biased)
   if (u_grain > 0.005) {
-    float cell = max(u_grainSize, 0.75);
-    vec2 pxCoord = v_uv * u_resolution;
-    float seed = floor(u_time * 24.0) * 19.17;
-    vec2 gp = (pxCoord + vec2(seed * 7.3, seed * 13.7)) / cell;
+    highp float cell = max(u_grainSize, 0.75);
+    highp vec2 pxCoord = v_uv * u_resolution;
+    highp float seed = floor(u_time * 24.0) * 19.17;
+    highp vec2 gp = (pxCoord + vec2(seed * 7.3, seed * 13.7)) / cell;
 
-    float nR = vnoise(gp + vec2(17.31, 91.07));
-    float nG = vnoise(gp + vec2(313.71, 717.13));
-    float nB = vnoise(gp + vec2(547.91, 991.37));
-    float nLuma = (nR + nG + nB) / 3.0;
+    float nR = float(vnoise(gp + vec2(17.31, 91.07)));
+    float nG = float(vnoise(gp + vec2(313.71, 717.13)));
+    float nB = float(vnoise(gp + vec2(547.91, 991.37)));
+    float nLuma = (nR + nG + nB) * 0.333333;
     vec3 noise = mix(vec3(nLuma), vec3(nR, nG, nB), 0.22) - 0.5;
 
     float L = clamp(dot(srgb, LUMA709), 0.0, 1.0);
@@ -373,9 +502,9 @@ void main() {
     srgb = clamp(srgb + noise * u_grain * 0.22 * w, 0.0, 1.0);
   }
 
-  // Burn-in stamp / watermark drawn in un-mirrored screen space so it never flips
+  // Burn-in stamp / watermark drawn in un-mirrored screen space (top-at-t=0)
   if (u_stampEnabled == 1) {
-    vec4 st = texture(u_stamp, v_uv);
+    vec4 st = texture(u_stamp, screenUv);
     srgb = mix(srgb, st.rgb, st.a);
   }
 
@@ -383,11 +512,77 @@ void main() {
 }
 `
 
-interface ProgramBundle {
+interface ShaderBase {
   program: WebGLProgram
   vert: WebGLShader
   frag: WebGLShader
-  uniforms: Map<string, WebGLUniformLocation | null>
+}
+
+interface DenoiseBundle extends ShaderBase {
+  uCurrent: WebGLUniformLocation | null
+  uHistory: WebGLUniformLocation | null
+  uTexel: WebGLUniformLocation | null
+  uStrength: WebGLUniformLocation | null
+  uHasHistory: WebGLUniformLocation | null
+}
+
+interface CasBundle extends ShaderBase {
+  uImage: WebGLUniformLocation | null
+  uTexel: WebGLUniformLocation | null
+  uSharpness: WebGLUniformLocation | null
+}
+
+interface HalationExtractBundle extends ShaderBase {
+  uImage: WebGLUniformLocation | null
+  uTexel: WebGLUniformLocation | null
+}
+
+interface HalationBlurBundle extends ShaderBase {
+  uImage: WebGLUniformLocation | null
+  uDir: WebGLUniformLocation | null
+}
+
+interface BurstBundle extends ShaderBase {
+  uCurr: WebGLUniformLocation | null
+  uRef: WebGLUniformLocation | null
+  uAccum: WebGLUniformLocation | null
+  uFrameIndex: WebGLUniformLocation | null
+}
+
+interface LinToSrgbBundle extends ShaderBase {
+  uImage: WebGLUniformLocation | null
+}
+
+interface GradeBundle extends ShaderBase {
+  uImage: WebGLUniformLocation | null
+  uRaw: WebGLUniformLocation | null
+  uLut: WebGLUniformLocation | null
+  uStamp: WebGLUniformLocation | null
+  uHalationTex: WebGLUniformLocation | null
+  uUseLut: WebGLUniformLocation | null
+  uStampEnabled: WebGLUniformLocation | null
+  uLutSize: WebGLUniformLocation | null
+  uLutIntensity: WebGLUniformLocation | null
+  uNeedsPreLinear: WebGLUniformLocation | null
+  uNeedsPostLinear: WebGLUniformLocation | null
+  uResolution: WebGLUniformLocation | null
+  uTime: WebGLUniformLocation | null
+  uMirror: WebGLUniformLocation | null
+  uZoom: WebGLUniformLocation | null
+  uSplitEnabled: WebGLUniformLocation | null
+  uSplitPos: WebGLUniformLocation | null
+  uExposure: WebGLUniformLocation | null
+  uContrast: WebGLUniformLocation | null
+  uShadows: WebGLUniformLocation | null
+  uHighlights: WebGLUniformLocation | null
+  uSaturation: WebGLUniformLocation | null
+  uTemperature: WebGLUniformLocation | null
+  uTint: WebGLUniformLocation | null
+  uGrain: WebGLUniformLocation | null
+  uGrainSize: WebGLUniformLocation | null
+  uHalation: WebGLUniformLocation | null
+  uVignette: WebGLUniformLocation | null
+  uVhsEffect: WebGLUniformLocation | null
 }
 
 interface FboTarget {
@@ -396,6 +591,33 @@ interface FboTarget {
   width: number
   height: number
   isFloat: boolean
+}
+
+interface CachedGradeUniforms {
+  useLut: number
+  stampEnabled: number
+  lutSize: number
+  lutIntensity: number
+  needsPreLinear: number
+  needsPostLinear: number
+  resW: number
+  resH: number
+  mirror: number
+  zoom: number
+  splitEnabled: number
+  splitPos: number
+  exposure: number
+  contrast: number
+  shadows: number
+  highlights: number
+  saturation: number
+  temperature: number
+  tint: number
+  grain: number
+  grainSize: number
+  halation: number
+  vignette: number
+  vhsEffect: number
 }
 
 type VideoFrameCallbackHandle = number
@@ -413,15 +635,19 @@ export class WebGLPipeline {
   private quadVao: WebGLVertexArrayObject | null = null
   private quadBuf: WebGLBuffer | null = null
 
-  private denoiseProg: ProgramBundle | null = null
-  private casProg: ProgramBundle | null = null
-  private burstProg: ProgramBundle | null = null
-  private linToSrgbProg: ProgramBundle | null = null
-  private gradeProg: ProgramBundle | null = null
+  private denoiseProg: DenoiseBundle | null = null
+  private casProg: CasBundle | null = null
+  private halationExtractProg: HalationExtractBundle | null = null
+  private halationBlurProg: HalationBlurBundle | null = null
+  private burstProg: BurstBundle | null = null
+  private linToSrgbProg: LinToSrgbBundle | null = null
+  private gradeProg: GradeBundle | null = null
 
   private rawTex: WebGLTexture | null = null
   private lutTex: WebGLTexture | null = null
   private stampTex: WebGLTexture | null = null
+  private stampWidth = 0
+  private stampHeight = 0
   private stampEnabled = false
   private digitalZoom = 1
   private recordingTurbo = false
@@ -429,14 +655,18 @@ export class WebGLPipeline {
   private activeLutSize = 2
   private hasActiveLut = false
 
+  // Lazily allocated FBOs (idle 4K VRAM stays minimal!)
   private historyFbos: [FboTarget | null, FboTarget | null] = [null, null]
   private historyIdx = 0
   private hasHistory = false
-
   private casFbo: FboTarget | null = null
-  private burstRefFbo: FboTarget | null = null
-  private burstAccumFbos: [FboTarget | null, FboTarget | null] = [null, null]
-  private burstSrgbFbo: FboTarget | null = null
+  private halationFboA: FboTarget | null = null
+  private halationFboB: FboTarget | null = null
+
+  // Cached uniform state to skip redundant gl.uniform* calls
+  private gradeCache: CachedGradeUniforms | null = null
+  private casCache: { w: number; h: number; sharpness: number } | null = null
+  private denoiseCache: { w: number; h: number; strength: number; hasHistory: number } | null = null
 
   private currentWidth = 0
   private currentHeight = 0
@@ -504,7 +734,7 @@ export class WebGLPipeline {
     this.gl = gl
     this.floatRenderable = Boolean(gl.getExtension('EXT_color_buffer_float'))
 
-    // Fullscreen quad VAO (positions + UVs)
+    // Fullscreen quad VAO (positions + standard bottom-left UVs)
     const data = new Float32Array([
       -1, -1, 0, 0,
        1, -1, 1, 0,
@@ -522,24 +752,135 @@ export class WebGLPipeline {
     gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8)
     gl.bindVertexArray(null)
 
-    this.denoiseProg = this.createProgram(DENOISE_FRAG_SRC, [
-      'u_current', 'u_history', 'u_texel', 'u_strength', 'u_hasHistory',
-    ])
-    this.casProg = this.createProgram(CAS_FRAG_SRC, [
-      'u_image', 'u_texel', 'u_sharpness',
-    ])
-    this.burstProg = this.createProgram(BURST_FRAG_SRC, [
-      'u_curr', 'u_ref', 'u_accum', 'u_frameIndex',
-    ])
-    this.linToSrgbProg = this.createProgram(LINEAR_TO_SRGB_FRAG_SRC, ['u_image'])
-    this.gradeProg = this.createProgram(GRADE_FRAG_SRC, [
-      'u_image', 'u_raw', 'u_lut', 'u_stamp', 'u_useLut', 'u_stampEnabled',
-      'u_lutSize', 'u_lutIntensity',
-      'u_resolution', 'u_time', 'u_mirror', 'u_zoom', 'u_splitEnabled', 'u_splitPos',
-      'u_exposure', 'u_contrast', 'u_shadows', 'u_highlights', 'u_saturation',
-      'u_temperature', 'u_tint', 'u_grain', 'u_grainSize', 'u_halation',
-      'u_vignette', 'u_vhsEffect',
-    ])
+    const dBase = this.createProgramBase(DENOISE_FRAG_SRC)
+    this.denoiseProg = dBase
+      ? {
+          ...dBase,
+          uCurrent: gl.getUniformLocation(dBase.program, 'u_current'),
+          uHistory: gl.getUniformLocation(dBase.program, 'u_history'),
+          uTexel: gl.getUniformLocation(dBase.program, 'u_texel'),
+          uStrength: gl.getUniformLocation(dBase.program, 'u_strength'),
+          uHasHistory: gl.getUniformLocation(dBase.program, 'u_hasHistory'),
+        }
+      : null
+    if (this.denoiseProg) {
+      gl.useProgram(this.denoiseProg.program)
+      gl.uniform1i(this.denoiseProg.uCurrent, 0)
+      gl.uniform1i(this.denoiseProg.uHistory, 1)
+    }
+
+    const cBase = this.createProgramBase(CAS_FRAG_SRC)
+    this.casProg = cBase
+      ? {
+          ...cBase,
+          uImage: gl.getUniformLocation(cBase.program, 'u_image'),
+          uTexel: gl.getUniformLocation(cBase.program, 'u_texel'),
+          uSharpness: gl.getUniformLocation(cBase.program, 'u_sharpness'),
+        }
+      : null
+    if (this.casProg) {
+      gl.useProgram(this.casProg.program)
+      gl.uniform1i(this.casProg.uImage, 0)
+    }
+
+    const heBase = this.createProgramBase(HALATION_EXTRACT_FRAG_SRC)
+    this.halationExtractProg = heBase
+      ? {
+          ...heBase,
+          uImage: gl.getUniformLocation(heBase.program, 'u_image'),
+          uTexel: gl.getUniformLocation(heBase.program, 'u_texel'),
+        }
+      : null
+    if (this.halationExtractProg) {
+      gl.useProgram(this.halationExtractProg.program)
+      gl.uniform1i(this.halationExtractProg.uImage, 0)
+    }
+
+    const hbBase = this.createProgramBase(HALATION_BLUR_FRAG_SRC)
+    this.halationBlurProg = hbBase
+      ? {
+          ...hbBase,
+          uImage: gl.getUniformLocation(hbBase.program, 'u_image'),
+          uDir: gl.getUniformLocation(hbBase.program, 'u_dir'),
+        }
+      : null
+    if (this.halationBlurProg) {
+      gl.useProgram(this.halationBlurProg.program)
+      gl.uniform1i(this.halationBlurProg.uImage, 0)
+    }
+
+    const bBase = this.createProgramBase(BURST_FRAG_SRC)
+    this.burstProg = bBase
+      ? {
+          ...bBase,
+          uCurr: gl.getUniformLocation(bBase.program, 'u_curr'),
+          uRef: gl.getUniformLocation(bBase.program, 'u_ref'),
+          uAccum: gl.getUniformLocation(bBase.program, 'u_accum'),
+          uFrameIndex: gl.getUniformLocation(bBase.program, 'u_frameIndex'),
+        }
+      : null
+    if (this.burstProg) {
+      gl.useProgram(this.burstProg.program)
+      gl.uniform1i(this.burstProg.uCurr, 0)
+      gl.uniform1i(this.burstProg.uRef, 1)
+      gl.uniform1i(this.burstProg.uAccum, 2)
+    }
+
+    const lBase = this.createProgramBase(LINEAR_TO_SRGB_FRAG_SRC)
+    this.linToSrgbProg = lBase
+      ? {
+          ...lBase,
+          uImage: gl.getUniformLocation(lBase.program, 'u_image'),
+        }
+      : null
+    if (this.linToSrgbProg) {
+      gl.useProgram(this.linToSrgbProg.program)
+      gl.uniform1i(this.linToSrgbProg.uImage, 0)
+    }
+
+    const gBase = this.createProgramBase(GRADE_FRAG_SRC)
+    this.gradeProg = gBase
+      ? {
+          ...gBase,
+          uImage: gl.getUniformLocation(gBase.program, 'u_image'),
+          uRaw: gl.getUniformLocation(gBase.program, 'u_raw'),
+          uLut: gl.getUniformLocation(gBase.program, 'u_lut'),
+          uStamp: gl.getUniformLocation(gBase.program, 'u_stamp'),
+          uHalationTex: gl.getUniformLocation(gBase.program, 'u_halationTex'),
+          uUseLut: gl.getUniformLocation(gBase.program, 'u_useLut'),
+          uStampEnabled: gl.getUniformLocation(gBase.program, 'u_stampEnabled'),
+          uLutSize: gl.getUniformLocation(gBase.program, 'u_lutSize'),
+          uLutIntensity: gl.getUniformLocation(gBase.program, 'u_lutIntensity'),
+          uNeedsPreLinear: gl.getUniformLocation(gBase.program, 'u_needsPreLinear'),
+          uNeedsPostLinear: gl.getUniformLocation(gBase.program, 'u_needsPostLinear'),
+          uResolution: gl.getUniformLocation(gBase.program, 'u_resolution'),
+          uTime: gl.getUniformLocation(gBase.program, 'u_time'),
+          uMirror: gl.getUniformLocation(gBase.program, 'u_mirror'),
+          uZoom: gl.getUniformLocation(gBase.program, 'u_zoom'),
+          uSplitEnabled: gl.getUniformLocation(gBase.program, 'u_splitEnabled'),
+          uSplitPos: gl.getUniformLocation(gBase.program, 'u_splitPos'),
+          uExposure: gl.getUniformLocation(gBase.program, 'u_exposure'),
+          uContrast: gl.getUniformLocation(gBase.program, 'u_contrast'),
+          uShadows: gl.getUniformLocation(gBase.program, 'u_shadows'),
+          uHighlights: gl.getUniformLocation(gBase.program, 'u_highlights'),
+          uSaturation: gl.getUniformLocation(gBase.program, 'u_saturation'),
+          uTemperature: gl.getUniformLocation(gBase.program, 'u_temperature'),
+          uTint: gl.getUniformLocation(gBase.program, 'u_tint'),
+          uGrain: gl.getUniformLocation(gBase.program, 'u_grain'),
+          uGrainSize: gl.getUniformLocation(gBase.program, 'u_grainSize'),
+          uHalation: gl.getUniformLocation(gBase.program, 'u_halation'),
+          uVignette: gl.getUniformLocation(gBase.program, 'u_vignette'),
+          uVhsEffect: gl.getUniformLocation(gBase.program, 'u_vhsEffect'),
+        }
+      : null
+    if (this.gradeProg) {
+      gl.useProgram(this.gradeProg.program)
+      gl.uniform1i(this.gradeProg.uImage, 0)
+      gl.uniform1i(this.gradeProg.uRaw, 1)
+      gl.uniform1i(this.gradeProg.uLut, 2)
+      gl.uniform1i(this.gradeProg.uStamp, 3)
+      gl.uniform1i(this.gradeProg.uHalationTex, 4)
+    }
 
     // Raw video upload texture
     this.rawTex = gl.createTexture()
@@ -549,11 +890,11 @@ export class WebGLPipeline {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
 
-    // Default identity 2x2x2 3D LUT texture so sampler3D is always valid
+    // Native 3D LUT texture (NEAREST because shader performs exact 4-tap tetrahedral texelFetch)
     this.lutTex = gl.createTexture()
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex)
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE)
@@ -567,12 +908,20 @@ export class WebGLPipeline {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]))
+    this.stampWidth = 1
+    this.stampHeight = 1
     this.stampEnabled = false
+
+    // Keep UNPACK_FLIP_Y_WEBGL permanently false for fast Android ANGLE/Vulkan video upload
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
 
     this.hasHistory = false
     this.rawTexAllocated = false
     this.currentWidth = 0
     this.currentHeight = 0
+    this.gradeCache = null
+    this.casCache = null
+    this.denoiseCache = null
   }
 
   private uploadIdentityLut() {
@@ -606,7 +955,7 @@ export class WebGLPipeline {
     return shader
   }
 
-  private createProgram(fragSrc: string, uniformNames: string[]): ProgramBundle | null {
+  private createProgramBase(fragSrc: string): ShaderBase | null {
     const gl = this.gl
     if (!gl) return null
     const vert = this.createShader(gl.VERTEX_SHADER, VERT_SRC)
@@ -617,7 +966,11 @@ export class WebGLPipeline {
       return null
     }
     const program = gl.createProgram()
-    if (!program) return null
+    if (!program) {
+      gl.deleteShader(vert)
+      gl.deleteShader(frag)
+      return null
+    }
     gl.attachShader(program, vert)
     gl.attachShader(program, frag)
     gl.bindAttribLocation(program, 0, 'a_pos')
@@ -630,11 +983,7 @@ export class WebGLPipeline {
       gl.deleteShader(frag)
       return null
     }
-    const uniforms = new Map<string, WebGLUniformLocation | null>()
-    for (const name of uniformNames) {
-      uniforms.set(name, gl.getUniformLocation(program, name))
-    }
-    return { program, vert, frag, uniforms }
+    return { program, vert, frag }
   }
 
   private createFbo(width: number, height: number, useFloat: boolean): FboTarget | null {
@@ -642,7 +991,11 @@ export class WebGLPipeline {
     if (!gl) return null
     const tex = gl.createTexture()
     const fbo = gl.createFramebuffer()
-    if (!tex || !fbo) return null
+    if (!tex || !fbo) {
+      if (tex) gl.deleteTexture(tex)
+      if (fbo) gl.deleteFramebuffer(fbo)
+      return null
+    }
 
     gl.bindTexture(gl.TEXTURE_2D, tex)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
@@ -669,6 +1022,75 @@ export class WebGLPipeline {
     this.gl.deleteTexture(target.tex)
   }
 
+  private releaseHistoryFbos() {
+    this.deleteFbo(this.historyFbos[0])
+    this.deleteFbo(this.historyFbos[1])
+    this.historyFbos = [null, null]
+    this.hasHistory = false
+    this.historyIdx = 0
+  }
+
+  private ensureHistoryFbos(width: number, height: number): boolean {
+    const a = this.historyFbos[0]
+    const b = this.historyFbos[1]
+    if (a && b && a.width === width && a.height === height) return true
+    this.releaseHistoryFbos()
+    const nextA = this.createFbo(width, height, false)
+    const nextB = this.createFbo(width, height, false)
+    if (!nextA || !nextB) {
+      this.deleteFbo(nextA)
+      this.deleteFbo(nextB)
+      return false
+    }
+    this.historyFbos = [nextA, nextB]
+    return true
+  }
+
+  private releaseCasFbo() {
+    this.deleteFbo(this.casFbo)
+    this.casFbo = null
+  }
+
+  private ensureCasFbo(width: number, height: number): FboTarget | null {
+    if (this.casFbo && this.casFbo.width === width && this.casFbo.height === height) {
+      return this.casFbo
+    }
+    this.releaseCasFbo()
+    this.casFbo = this.createFbo(width, height, false)
+    return this.casFbo
+  }
+
+  private releaseHalationFbos() {
+    this.deleteFbo(this.halationFboA)
+    this.deleteFbo(this.halationFboB)
+    this.halationFboA = null
+    this.halationFboB = null
+  }
+
+  private ensureHalationFbos(fullW: number, fullH: number): boolean {
+    const qw = Math.max(1, Math.ceil(fullW / 4))
+    const qh = Math.max(1, Math.ceil(fullH / 4))
+    if (
+      this.halationFboA &&
+      this.halationFboB &&
+      this.halationFboA.width === qw &&
+      this.halationFboA.height === qh
+    ) {
+      return true
+    }
+    this.releaseHalationFbos()
+    const a = this.createFbo(qw, qh, false)
+    const b = this.createFbo(qw, qh, false)
+    if (!a || !b) {
+      this.deleteFbo(a)
+      this.deleteFbo(b)
+      return false
+    }
+    this.halationFboA = a
+    this.halationFboB = b
+    return true
+  }
+
   private ensureSize(width: number, height: number) {
     const gl = this.gl
     if (!gl || width <= 0 || height <= 0) return
@@ -686,40 +1108,94 @@ export class WebGLPipeline {
       this.rawTexAllocated = true
     }
 
-    this.deleteFbo(this.historyFbos[0])
-    this.deleteFbo(this.historyFbos[1])
-    this.deleteFbo(this.casFbo)
-    this.deleteFbo(this.burstRefFbo)
-    this.deleteFbo(this.burstAccumFbos[0])
-    this.deleteFbo(this.burstAccumFbos[1])
-    this.deleteFbo(this.burstSrgbFbo)
-
-    this.historyFbos = [this.createFbo(width, height, false), this.createFbo(width, height, false)]
-    this.casFbo = this.createFbo(width, height, false)
-    this.burstRefFbo = this.createFbo(width, height, true)
-    this.burstAccumFbos = [this.createFbo(width, height, true), this.createFbo(width, height, true)]
-    this.burstSrgbFbo = this.createFbo(width, height, false)
-    this.hasHistory = false
-    this.historyIdx = 0
+    // Release old-size lazy FBOs; they are allocated strictly on demand when their effect is active
+    this.releaseHistoryFbos()
+    this.releaseCasFbo()
+    this.releaseHalationFbos()
   }
 
   isSupported(): boolean {
     return this.gl !== null && this.gradeProg !== null && !this.contextLost
   }
 
-  setGrade(next: GradeParams) {
+  /**
+   * Returns true when no LUT, grading slider, VHS FX, stamp, digital zoom, split compare,
+   * mirror capture, or active enhancement pass is modifying pixels (safe for raw track bypass).
+   */
+  isNeutral(): boolean {
+    const g = this.grade
+    const enhanceActive =
+      !this.recordingTurbo &&
+      (this.quality.denoise > 0.001 || this.quality.sharpness > 0.001)
+    return (
+      !this.hasActiveLut &&
+      !g.lutId &&
+      Math.abs(g.exposure) <= 0.001 &&
+      Math.abs(g.contrast) <= 0.001 &&
+      Math.abs(g.shadows) <= 0.001 &&
+      Math.abs(g.highlights) <= 0.001 &&
+      Math.abs(g.saturation) <= 0.001 &&
+      Math.abs(g.temperature) <= 0.001 &&
+      Math.abs(g.tint) <= 0.001 &&
+      g.grain <= 0.005 &&
+      g.halation <= 0.005 &&
+      g.vignette <= 0.005 &&
+      !g.vhsEffect &&
+      !this.stampEnabled &&
+      this.digitalZoom <= 1.001 &&
+      !this.splitEnabled &&
+      !this.quality.mirrorCapture &&
+      !enhanceActive
+    )
+  }
+
+  private applyGradeState(next: GradeParams) {
     this.grade = { ...next }
+    if (next.halation <= 0.005) {
+      this.releaseHalationFbos()
+    }
+  }
+
+  private applyQualityState(next: QualityParams) {
+    const denoiseOff = next.denoise <= 0.001
+    const sharpOff = next.sharpness <= 0.001
+    this.quality = { ...next }
+    if (denoiseOff) {
+      this.releaseHistoryFbos()
+    }
+    if (sharpOff) {
+      this.releaseCasFbo()
+    }
+  }
+
+  /** Coalesced state updater: updates grade, quality, and split compare with at most one render */
+  setState(
+    nextGrade: GradeParams,
+    nextQuality: QualityParams,
+    splitCompare?: { enabled: boolean; pos?: number }
+  ) {
+    this.applyGradeState(nextGrade)
+    this.applyQualityState(nextQuality)
+    if (splitCompare) {
+      this.splitEnabled = splitCompare.enabled
+      if (splitCompare.pos !== undefined) {
+        this.splitPos = Math.max(0.02, Math.min(0.98, splitCompare.pos))
+      }
+    }
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false)
+    }
+  }
+
+  setGrade(next: GradeParams) {
+    this.applyGradeState(next)
     if (this.activeVideo) {
       this.renderFrame(this.activeVideo, false)
     }
   }
 
   setQuality(next: QualityParams) {
-    const denoiseChanged = Math.abs(next.denoise - this.quality.denoise) > 0.001
-    this.quality = { ...next }
-    if (denoiseChanged && next.denoise <= 0.001) {
-      this.hasHistory = false
-    }
+    this.applyQualityState(next)
     if (this.activeVideo) {
       this.renderFrame(this.activeVideo, false)
     }
@@ -727,6 +1203,11 @@ export class WebGLPipeline {
 
   setRecordingMode(recording: boolean, mobileTurbo: boolean) {
     this.recordingTurbo = recording && mobileTurbo
+    if (this.recordingTurbo) {
+      // Free transient FBOs while mobile recording bypasses denoise/CAS
+      this.releaseHistoryFbos()
+      this.releaseCasFbo()
+    }
   }
 
   setDigitalZoom(zoom: number) {
@@ -744,20 +1225,28 @@ export class WebGLPipeline {
     }
   }
 
-  /** Uploads a transparent overlay canvas (date / timecode / camcorder) to burn into frames */
+  /** Uploads a transparent overlay canvas (date / timecode / camcorder) using persistent texSubImage2D */
   uploadStamp(canvas: HTMLCanvasElement | null, enabled: boolean) {
     this.stampEnabled = enabled && Boolean(canvas)
     const gl = this.gl
     if (!gl || !this.stampTex || !canvas || !enabled) {
-      if (this.activeVideo) this.renderFrame(this.activeVideo, false)
+      if (this.activeVideo && !this.running && !this.recordingTurbo) {
+        this.renderFrame(this.activeVideo, false)
+      }
       return
     }
     gl.bindTexture(gl.TEXTURE_2D, this.stampTex)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-    if (this.activeVideo && !this.recordingTurbo) {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+    if (canvas.width === this.stampWidth && canvas.height === this.stampHeight) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas)
+      this.stampWidth = canvas.width
+      this.stampHeight = canvas.height
+    }
+    // Avoid synchronous full-res render while rVFC/rAF or recording is already ticking
+    if (this.activeVideo && !this.running && !this.recordingTurbo) {
       this.renderFrame(this.activeVideo, false)
     }
   }
@@ -767,6 +1256,9 @@ export class WebGLPipeline {
     if (!this.gl || !this.lutTex) return
     if (!entry) {
       this.hasActiveLut = false
+      if (this.activeVideo && !this.running) {
+        this.renderFrame(this.activeVideo, false)
+      }
       return
     }
     const rgba = getLutRgbaData(entry)
@@ -775,7 +1267,6 @@ export class WebGLPipeline {
       return
     }
     const gl = this.gl
-    // Crucial: UNPACK_FLIP_Y_WEBGL must be false before uploading 3D textures
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex)
     gl.texImage3D(
@@ -808,83 +1299,192 @@ export class WebGLPipeline {
     }
     this.ensureSize(video.videoWidth, video.videoHeight)
     gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+    // UNPACK_FLIP_Y_WEBGL stays false for Android Chrome ANGLE/Vulkan fast video upload path
     if (this.rawTexAllocated) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video)
     } else {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
       this.rawTexAllocated = true
     }
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
     return true
+  }
+
+  private runHalationPass(sourceTex: WebGLTexture, fullW: number, fullH: number): WebGLTexture | null {
+    const gl = this.gl
+    if (
+      !gl ||
+      !this.halationExtractProg ||
+      !this.halationBlurProg ||
+      !this.quadVao ||
+      !this.ensureHalationFbos(fullW, fullH)
+    ) {
+      return null
+    }
+    const fboA = this.halationFboA!
+    const fboB = this.halationFboB!
+    const qw = fboA.width
+    const qh = fboA.height
+    const radius = 1.0 + this.grade.halation * 1.6
+
+    gl.bindVertexArray(this.quadVao)
+    gl.viewport(0, 0, qw, qh)
+
+    // Extract & 4-tap downsample highlights into quarter-res FBO A
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboA.fbo)
+    gl.useProgram(this.halationExtractProg.program)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, sourceTex)
+    gl.uniform2f(this.halationExtractProg.uTexel, 0.5 / fullW, 0.5 / fullH)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    // Horizontal separable blur: A -> B
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB.fbo)
+    gl.useProgram(this.halationBlurProg.program)
+    gl.bindTexture(gl.TEXTURE_2D, fboA.tex)
+    gl.uniform2f(this.halationBlurProg.uDir, radius / qw, 0)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    // Vertical separable blur: B -> A
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboA.fbo)
+    gl.bindTexture(gl.TEXTURE_2D, fboB.tex)
+    gl.uniform2f(this.halationBlurProg.uDir, 0, radius / qh)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    return fboA.tex
   }
 
   private runPostFromRaw(sourceTex: WebGLTexture, mirror: boolean, allowSplit: boolean) {
     const gl = this.gl
-    if (!gl || !this.quadVao || !this.casProg || !this.gradeProg || !this.casFbo) return
+    if (!gl || !this.quadVao || !this.gradeProg) return
 
     const w = this.currentWidth
     const h = this.currentHeight
     gl.bindVertexArray(this.quadVao)
-    gl.viewport(0, 0, w, h)
 
-    // Pass 2: CAS sharpening (skip FBO render completely when sharpness is 0 or mobile recording!)
+    // Pass 2: Lazy CAS sharpening (skip FBO allocation & render when sharpness is 0 or turbo)
     let gradeInputTex: WebGLTexture = sourceTex
-    if (!this.recordingTurbo && this.quality.sharpness > 0.001) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.casFbo.fbo)
-      gl.useProgram(this.casProg.program)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, sourceTex)
-      gl.uniform1i(this.casProg.uniforms.get('u_image')!, 0)
-      gl.uniform2f(this.casProg.uniforms.get('u_texel')!, 1 / w, 1 / h)
-      gl.uniform1f(this.casProg.uniforms.get('u_sharpness')!, this.quality.sharpness)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      gradeInputTex = this.casFbo.tex
+    if (!this.recordingTurbo && this.quality.sharpness > 0.001 && this.casProg) {
+      const casFbo = this.ensureCasFbo(w, h)
+      if (casFbo) {
+        gl.viewport(0, 0, w, h)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, casFbo.fbo)
+        gl.useProgram(this.casProg.program)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, sourceTex)
+        const cc = this.casCache
+        if (!cc || cc.w !== w || cc.h !== h) {
+          gl.uniform2f(this.casProg.uTexel, 1 / w, 1 / h)
+        }
+        if (!cc || cc.sharpness !== this.quality.sharpness) {
+          gl.uniform1f(this.casProg.uSharpness, this.quality.sharpness)
+        }
+        this.casCache = { w, h, sharpness: this.quality.sharpness }
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        gradeInputTex = casFbo.tex
+      }
     }
 
-    // Pass 3: Grade + 3D LUT -> Screen canvas
+    // Optional quarter-res halation pass (runs at 1/16th pixel count)
+    const g = this.grade
+    let halationTex: WebGLTexture | null = null
+    if (g.halation > 0.005) {
+      halationTex = this.runHalationPass(gradeInputTex, w, h)
+    }
+
+    // Pass 3: Grade + 4-tap tetrahedral 3D LUT -> Screen canvas
+    gl.viewport(0, 0, w, h)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.useProgram(this.gradeProg.program)
+
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, gradeInputTex)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_image')!, 0)
-
     gl.activeTexture(gl.TEXTURE1)
     gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_raw')!, 1)
-
     gl.activeTexture(gl.TEXTURE2)
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_lut')!, 2)
-
     gl.activeTexture(gl.TEXTURE3)
     gl.bindTexture(gl.TEXTURE_2D, this.stampTex)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_stamp')!, 3)
+    if (halationTex) {
+      gl.activeTexture(gl.TEXTURE4)
+      gl.bindTexture(gl.TEXTURE_2D, halationTex)
+    }
 
-    const g = this.grade
-    gl.uniform1i(this.gradeProg.uniforms.get('u_useLut')!, this.hasActiveLut ? 1 : 0)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_stampEnabled')!, this.stampEnabled ? 1 : 0)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_lutSize')!, this.activeLutSize)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_lutIntensity')!, g.lutIntensity)
-    gl.uniform2f(this.gradeProg.uniforms.get('u_resolution')!, w, h)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_time')!, (performance.now() - this.startTime) / 1000)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_mirror')!, mirror ? 1 : 0)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_zoom')!, this.digitalZoom)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_splitEnabled')!, allowSplit && this.splitEnabled ? 1 : 0)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_splitPos')!, this.splitPos)
+    const useLut = this.hasActiveLut ? 1 : 0
+    const stampEnabled = this.stampEnabled ? 1 : 0
+    const needsPreLinear =
+      Math.abs(g.exposure) > 0.001 || Math.abs(g.temperature) > 0.001 || Math.abs(g.tint) > 0.001
+        ? 1
+        : 0
+    const needsPostLinear =
+      Math.abs(g.contrast) > 0.001 ||
+      Math.abs(g.shadows) > 0.001 ||
+      Math.abs(g.highlights) > 0.001 ||
+      Math.abs(g.saturation) > 0.001
+        ? 1
+        : 0
+    const mirrorInt = mirror ? 1 : 0
+    const splitInt = allowSplit && this.splitEnabled ? 1 : 0
+    const vhsInt = g.vhsEffect ? 1 : 0
+    const halationAmt = halationTex ? g.halation : 0
 
-    gl.uniform1f(this.gradeProg.uniforms.get('u_exposure')!, g.exposure)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_contrast')!, g.contrast)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_shadows')!, g.shadows)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_highlights')!, g.highlights)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_saturation')!, g.saturation)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_temperature')!, g.temperature)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_tint')!, g.tint)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_grain')!, g.grain)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_grainSize')!, g.grainSize)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_halation')!, g.halation)
-    gl.uniform1f(this.gradeProg.uniforms.get('u_vignette')!, g.vignette)
-    gl.uniform1i(this.gradeProg.uniforms.get('u_vhsEffect')!, g.vhsEffect ? 1 : 0)
+    const gc = this.gradeCache
+    const gp = this.gradeProg
+
+    // Time updates for animated grain or VHS jitter only
+    if (g.grain > 0.005 || vhsInt === 1) {
+      gl.uniform1f(gp.uTime, (performance.now() - this.startTime) / 1000)
+    }
+
+    if (!gc || gc.useLut !== useLut) gl.uniform1i(gp.uUseLut, useLut)
+    if (!gc || gc.stampEnabled !== stampEnabled) gl.uniform1i(gp.uStampEnabled, stampEnabled)
+    if (!gc || gc.lutSize !== this.activeLutSize) gl.uniform1f(gp.uLutSize, this.activeLutSize)
+    if (!gc || gc.lutIntensity !== g.lutIntensity) gl.uniform1f(gp.uLutIntensity, g.lutIntensity)
+    if (!gc || gc.needsPreLinear !== needsPreLinear) gl.uniform1i(gp.uNeedsPreLinear, needsPreLinear)
+    if (!gc || gc.needsPostLinear !== needsPostLinear) gl.uniform1i(gp.uNeedsPostLinear, needsPostLinear)
+    if (!gc || gc.resW !== w || gc.resH !== h) gl.uniform2f(gp.uResolution, w, h)
+    if (!gc || gc.mirror !== mirrorInt) gl.uniform1i(gp.uMirror, mirrorInt)
+    if (!gc || gc.zoom !== this.digitalZoom) gl.uniform1f(gp.uZoom, this.digitalZoom)
+    if (!gc || gc.splitEnabled !== splitInt) gl.uniform1i(gp.uSplitEnabled, splitInt)
+    if (!gc || gc.splitPos !== this.splitPos) gl.uniform1f(gp.uSplitPos, this.splitPos)
+    if (!gc || gc.exposure !== g.exposure) gl.uniform1f(gp.uExposure, g.exposure)
+    if (!gc || gc.contrast !== g.contrast) gl.uniform1f(gp.uContrast, g.contrast)
+    if (!gc || gc.shadows !== g.shadows) gl.uniform1f(gp.uShadows, g.shadows)
+    if (!gc || gc.highlights !== g.highlights) gl.uniform1f(gp.uHighlights, g.highlights)
+    if (!gc || gc.saturation !== g.saturation) gl.uniform1f(gp.uSaturation, g.saturation)
+    if (!gc || gc.temperature !== g.temperature) gl.uniform1f(gp.uTemperature, g.temperature)
+    if (!gc || gc.tint !== g.tint) gl.uniform1f(gp.uTint, g.tint)
+    if (!gc || gc.grain !== g.grain) gl.uniform1f(gp.uGrain, g.grain)
+    if (!gc || gc.grainSize !== g.grainSize) gl.uniform1f(gp.uGrainSize, g.grainSize)
+    if (!gc || gc.halation !== halationAmt) gl.uniform1f(gp.uHalation, halationAmt)
+    if (!gc || gc.vignette !== g.vignette) gl.uniform1f(gp.uVignette, g.vignette)
+    if (!gc || gc.vhsEffect !== vhsInt) gl.uniform1i(gp.uVhsEffect, vhsInt)
+
+    this.gradeCache = {
+      useLut,
+      stampEnabled,
+      lutSize: this.activeLutSize,
+      lutIntensity: g.lutIntensity,
+      needsPreLinear,
+      needsPostLinear,
+      resW: w,
+      resH: h,
+      mirror: mirrorInt,
+      zoom: this.digitalZoom,
+      splitEnabled: splitInt,
+      splitPos: this.splitPos,
+      exposure: g.exposure,
+      contrast: g.contrast,
+      shadows: g.shadows,
+      highlights: g.highlights,
+      saturation: g.saturation,
+      temperature: g.temperature,
+      tint: g.tint,
+      grain: g.grain,
+      grainSize: g.grainSize,
+      halation: halationAmt,
+      vignette: g.vignette,
+      vhsEffect: vhsInt,
+    }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
@@ -905,34 +1505,44 @@ export class WebGLPipeline {
     if (!w || !h) return
 
     let denoisedTex: WebGLTexture = this.rawTex
-    const prevFbo = this.historyFbos[this.historyIdx]
-    const nextFbo = this.historyFbos[1 - this.historyIdx]
+    const wantDenoise = !this.recordingTurbo && this.quality.denoise > 0.001
 
-    if (shouldUpload && !this.recordingTurbo && this.quality.denoise > 0.001 && prevFbo && nextFbo && this.quadVao) {
-      gl.bindVertexArray(this.quadVao)
-      gl.viewport(0, 0, w, h)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo.fbo)
-      gl.useProgram(this.denoiseProg.program)
+    if (wantDenoise && this.ensureHistoryFbos(w, h) && this.quadVao) {
+      const prevFbo = this.historyFbos[this.historyIdx]!
+      const nextFbo = this.historyFbos[1 - this.historyIdx]!
 
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
-      gl.uniform1i(this.denoiseProg.uniforms.get('u_current')!, 0)
+      if (shouldUpload) {
+        gl.bindVertexArray(this.quadVao)
+        gl.viewport(0, 0, w, h)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo.fbo)
+        gl.useProgram(this.denoiseProg.program)
 
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, prevFbo.tex)
-      gl.uniform1i(this.denoiseProg.uniforms.get('u_history')!, 1)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+        gl.activeTexture(gl.TEXTURE1)
+        gl.bindTexture(gl.TEXTURE_2D, prevFbo.tex)
 
-      gl.uniform2f(this.denoiseProg.uniforms.get('u_texel')!, 1 / w, 1 / h)
-      gl.uniform1f(this.denoiseProg.uniforms.get('u_strength')!, this.quality.denoise)
-      gl.uniform1i(this.denoiseProg.uniforms.get('u_hasHistory')!, this.hasHistory ? 1 : 0)
+        const dc = this.denoiseCache
+        const hasHistInt = this.hasHistory ? 1 : 0
+        if (!dc || dc.w !== w || dc.h !== h) {
+          gl.uniform2f(this.denoiseProg.uTexel, 1 / w, 1 / h)
+        }
+        if (!dc || dc.strength !== this.quality.denoise) {
+          gl.uniform1f(this.denoiseProg.uStrength, this.quality.denoise)
+        }
+        if (!dc || dc.hasHistory !== hasHistInt) {
+          gl.uniform1i(this.denoiseProg.uHasHistory, hasHistInt)
+        }
+        this.denoiseCache = { w, h, strength: this.quality.denoise, hasHistory: hasHistInt }
 
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
 
-      this.historyIdx = 1 - this.historyIdx
-      this.hasHistory = true
-      denoisedTex = nextFbo.tex
-    } else if (!this.recordingTurbo && this.quality.denoise > 0.001 && this.hasHistory && prevFbo) {
-      denoisedTex = prevFbo.tex
+        this.historyIdx = 1 - this.historyIdx
+        this.hasHistory = true
+        denoisedTex = nextFbo.tex
+      } else if (this.hasHistory) {
+        denoisedTex = prevFbo.tex
+      }
     }
 
     this.runPostFromRaw(denoisedTex, mirror, allowSplit)
@@ -979,7 +1589,7 @@ export class WebGLPipeline {
       }
     }
 
-    // Also render immediately once so UI doesn't wait for next tick
+    // Render immediately once so UI doesn't wait for next tick
     this.renderFrame(video, true)
     scheduleNext()
   }
@@ -1046,7 +1656,8 @@ export class WebGLPipeline {
 
   /**
    * Captures N consecutive frames, stacks them in linear light with motion rejection
-   * against frame 0 (dramatically lowering shadow noise), then runs CAS + LUT grade.
+   * against frame 0, then runs CAS + LUT grade. Burst FBOs are allocated ONLY for the
+   * duration of the burst and deleted immediately afterward to keep 4K idle VRAM tiny.
    */
   async captureBurstFrame(
     video: HTMLVideoElement,
@@ -1061,11 +1672,7 @@ export class WebGLPipeline {
       !this.burstProg ||
       !this.linToSrgbProg ||
       !this.quadVao ||
-      !this.rawTex ||
-      !this.burstRefFbo ||
-      !this.burstAccumFbos[0] ||
-      !this.burstAccumFbos[1] ||
-      !this.burstSrgbFbo
+      !this.rawTex
     ) {
       const single = await this.captureSingleFrame(video, mime, quality)
       return single ? { ...single, frames: 1 } : null
@@ -1075,6 +1682,11 @@ export class WebGLPipeline {
     const v = video as VideoWithRVFC
     const wasRunning = this.running
     this.stopRenderLoop()
+
+    let burstRefFbo: FboTarget | null = null
+    let burstAccumA: FboTarget | null = null
+    let burstAccumB: FboTarget | null = null
+    let burstSrgbFbo: FboTarget | null = null
 
     try {
       let accumIdx = 0
@@ -1086,72 +1698,84 @@ export class WebGLPipeline {
 
         const w = this.currentWidth
         const h = this.currentHeight
+
+        // Lazily allocate burst FBOs once we know the frame size
+        if (!burstRefFbo) {
+          burstRefFbo = this.createFbo(w, h, true)
+          burstAccumA = this.createFbo(w, h, true)
+          burstAccumB = this.createFbo(w, h, true)
+          burstSrgbFbo = this.createFbo(w, h, false)
+          if (!burstRefFbo || !burstAccumA || !burstAccumB || !burstSrgbFbo) {
+            const single = await this.captureSingleFrame(video, mime, quality)
+            return single ? { ...single, frames: 1 } : null
+          }
+        }
+
+        const accumPair: [FboTarget, FboTarget] = [burstAccumA!, burstAccumB!]
         gl.bindVertexArray(this.quadVao)
         gl.viewport(0, 0, w, h)
 
         // Snapshot frame 0 as reference for motion rejection
         if (captured === 0) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.burstRefFbo.fbo)
+          gl.bindFramebuffer(gl.FRAMEBUFFER, burstRefFbo.fbo)
           gl.useProgram(this.burstProg.program)
           gl.activeTexture(gl.TEXTURE0)
           gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
-          gl.uniform1i(this.burstProg.uniforms.get('u_curr')!, 0)
-          gl.uniform1i(this.burstProg.uniforms.get('u_ref')!, 0)
-          gl.uniform1i(this.burstProg.uniforms.get('u_accum')!, 0)
-          gl.uniform1f(this.burstProg.uniforms.get('u_frameIndex')!, 0)
-          // Note: burstRefFbo stores raw linear frame 0 (ok for ref comparison)
+          gl.activeTexture(gl.TEXTURE1)
+          gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+          gl.activeTexture(gl.TEXTURE2)
+          gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+          gl.uniform1f(this.burstProg.uFrameIndex, 0)
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
         }
 
-        const prevAccum = this.burstAccumFbos[accumIdx]!
-        const nextAccum = this.burstAccumFbos[1 - accumIdx]!
+        const prevAccum = accumPair[accumIdx]
+        const nextAccum = accumPair[1 - accumIdx]
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, nextAccum.fbo)
         gl.useProgram(this.burstProg.program)
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
-        gl.uniform1i(this.burstProg.uniforms.get('u_curr')!, 0)
-
         gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, this.burstRefFbo.tex)
-        gl.uniform1i(this.burstProg.uniforms.get('u_ref')!, 1)
-
+        gl.bindTexture(gl.TEXTURE_2D, burstRefFbo.tex)
         gl.activeTexture(gl.TEXTURE2)
         gl.bindTexture(gl.TEXTURE_2D, prevAccum.tex)
-        gl.uniform1i(this.burstProg.uniforms.get('u_accum')!, 2)
-
-        gl.uniform1f(this.burstProg.uniforms.get('u_frameIndex')!, captured)
+        gl.uniform1f(this.burstProg.uFrameIndex, captured)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
 
         accumIdx = 1 - accumIdx
         captured += 1
       }
 
-      if (captured === 0) return null
+      if (captured === 0 || !burstAccumA || !burstAccumB || !burstSrgbFbo) return null
 
       // Convert accumulated linear buffer back to sRGB
-      const finalAccum = this.burstAccumFbos[accumIdx]!
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.burstSrgbFbo.fbo)
+      const finalAccum = accumIdx === 0 ? burstAccumA : burstAccumB
+      gl.bindFramebuffer(gl.FRAMEBUFFER, burstSrgbFbo.fbo)
       gl.useProgram(this.linToSrgbProg.program)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, finalAccum.tex)
-      gl.uniform1i(this.linToSrgbProg.uniforms.get('u_image')!, 0)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
 
       // Run CAS + 3D LUT + Film Grade on stacked image without split divider
-      this.runPostFromRaw(this.burstSrgbFbo.tex, this.quality.mirrorCapture, false)
+      this.runPostFromRaw(burstSrgbFbo.tex, this.quality.mirrorCapture, false)
 
       const blob = await this.canvasToBlob(mime, quality)
       if (!blob) return null
       return { blob, width: this.currentWidth, height: this.currentHeight, frames: captured }
     } finally {
+      // Immediately reclaim ~232 MB at 4K once burst finishes
+      this.deleteFbo(burstRefFbo)
+      this.deleteFbo(burstAccumA)
+      this.deleteFbo(burstAccumB)
+      this.deleteFbo(burstSrgbFbo)
       if (wasRunning && this.activeVideo) {
         this.startRenderLoop(this.activeVideo)
       }
     }
   }
 
-  private deleteProgramBundle(bundle: ProgramBundle | null) {
+  private deleteProgramBase(bundle: ShaderBase | null) {
     const gl = this.gl
     if (!gl || !bundle) return
     gl.deleteProgram(bundle.program)
@@ -1166,13 +1790,9 @@ export class WebGLPipeline {
 
     const gl = this.gl
     if (!gl) return
-    this.deleteFbo(this.historyFbos[0])
-    this.deleteFbo(this.historyFbos[1])
-    this.deleteFbo(this.casFbo)
-    this.deleteFbo(this.burstRefFbo)
-    this.deleteFbo(this.burstAccumFbos[0])
-    this.deleteFbo(this.burstAccumFbos[1])
-    this.deleteFbo(this.burstSrgbFbo)
+    this.releaseHistoryFbos()
+    this.releaseCasFbo()
+    this.releaseHalationFbos()
 
     if (this.rawTex) gl.deleteTexture(this.rawTex)
     if (this.lutTex) gl.deleteTexture(this.lutTex)
@@ -1180,11 +1800,13 @@ export class WebGLPipeline {
     if (this.quadBuf) gl.deleteBuffer(this.quadBuf)
     if (this.quadVao) gl.deleteVertexArray(this.quadVao)
 
-    this.deleteProgramBundle(this.denoiseProg)
-    this.deleteProgramBundle(this.casProg)
-    this.deleteProgramBundle(this.burstProg)
-    this.deleteProgramBundle(this.linToSrgbProg)
-    this.deleteProgramBundle(this.gradeProg)
+    this.deleteProgramBase(this.denoiseProg)
+    this.deleteProgramBase(this.casProg)
+    this.deleteProgramBase(this.halationExtractProg)
+    this.deleteProgramBase(this.halationBlurProg)
+    this.deleteProgramBase(this.burstProg)
+    this.deleteProgramBase(this.linToSrgbProg)
+    this.deleteProgramBase(this.gradeProg)
 
     this.activeVideo = null
     this.gl = null
