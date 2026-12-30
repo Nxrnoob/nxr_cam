@@ -15,6 +15,10 @@ type WebkitWindow = Window & {
   webkitAudioContext?: typeof AudioContext
 }
 
+function isContextRunning(ctx: AudioContext): boolean {
+  return ctx.state === 'running'
+}
+
 /**
  * Web Audio pipeline for cinema-grade microphone capture and live VU metering:
  *   MediaStreamSource -> [optional 80 Hz high-pass] -> AnalyserNode -> MediaStreamDestination
@@ -30,6 +34,7 @@ export class AudioEngine {
   private destination: MediaStreamAudioDestinationNode | null = null
   private windCut = false
   private profile: AudioProfile = 'raw'
+  private generation = 0
 
   // Pre-allocated analysis buffer reused on every getLevels() call
   private readonly timeDomain: Float32Array<ArrayBuffer> = new Float32Array(
@@ -83,7 +88,9 @@ export class AudioEngine {
   }
 
   async start(profile: AudioProfile, windCut: boolean): Promise<MediaStreamTrack | null> {
-    this.stop()
+    const gen = ++this.generation
+    // Stop any superseded graph/stream without bumping the generation token again.
+    this.release()
     this.profile = profile
     this.windCut = windCut
 
@@ -92,8 +99,16 @@ export class AudioEngine {
       audio: this.buildConstraints(profile),
     })
 
+    if (gen !== this.generation) {
+      // A newer start() or stop() superseded this request while getUserMedia
+      // was pending: release this stream so the microphone is never leaked.
+      for (const track of stream.getTracks()) track.stop()
+      return this.getProcessedTrack()
+    }
+
+    let ctx: AudioContext | null = null
     try {
-      const ctx = this.createAudioContext()
+      ctx = this.createAudioContext()
       if (ctx.state === 'suspended') {
         // Never block camera boot waiting for a user gesture on mobile Safari/Chrome;
         // AudioContext resumes automatically on first tap via resume().
@@ -123,22 +138,30 @@ export class AudioEngine {
       return this.getProcessedTrack()
     } catch (err) {
       for (const track of stream.getTracks()) track.stop()
-      this.stop()
+      if (ctx && ctx.state !== 'closed') {
+        void ctx.close().catch(() => {})
+      }
+      if (gen === this.generation) {
+        this.release()
+      }
       throw err
     }
   }
 
   /**
    * Call inside a user gesture handler if the browser kept AudioContext suspended.
+   * Returns true only when the context is actually running afterwards.
    */
-  async resume(): Promise<void> {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      try {
-        await this.ctx.resume()
-      } catch {
-        // Ignore resume failure outside user gesture
-      }
+  async resume(): Promise<boolean> {
+    const ctx = this.ctx
+    if (!ctx || ctx.state === 'closed') return false
+    if (ctx.state === 'running') return true
+    try {
+      await ctx.resume()
+    } catch {
+      // Ignore resume failure outside user gesture
     }
+    return isContextRunning(ctx)
   }
 
   setWindCut(enabled: boolean): void {
@@ -152,8 +175,10 @@ export class AudioEngine {
   }
 
   isRunning(): boolean {
+    const ctx = this.ctx
+    if (!ctx || ctx.state !== 'running') return false
     const raw = this.getRawTrack()
-    return this.ctx !== null && raw !== null && raw.readyState === 'live'
+    return raw !== null && raw.readyState === 'live'
   }
 
   getLevels(): AudioLevels {
@@ -173,11 +198,14 @@ export class AudioEngine {
     }
 
     const rms = Math.min(1, Math.sqrt(sumSq / buf.length))
+    // Detect clipping on the RAW (un-clamped) float peak before clamping
+    // the display level to 1.0, so overs >= 1.0 are reported honestly.
+    const clipped = peak >= CLIP_THRESHOLD
     const clampedPeak = Math.min(1, peak)
     return {
       rms,
       peak: clampedPeak,
-      clipped: clampedPeak >= CLIP_THRESHOLD,
+      clipped,
     }
   }
 
@@ -190,6 +218,11 @@ export class AudioEngine {
   }
 
   stop(): void {
+    this.generation++
+    this.release()
+  }
+
+  private release(): void {
     try {
       this.source?.disconnect()
     } catch {

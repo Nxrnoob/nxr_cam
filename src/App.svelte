@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte'
+  import { onDestroy, onMount, tick, untrack } from 'svelte'
   import { AudioEngine } from './lib/audioEngine'
   import { CameraManager, type VideoLens } from './lib/cameraManager'
   import { injectJpegExif } from './lib/exifWriter'
@@ -8,6 +8,7 @@
     isFolderSaveSupported,
     normalizeMediaMime,
     pickSaveFolder,
+    saveBlobToActiveFolder,
     saveBlobToDisk,
     shareMediaFile,
   } from './lib/fileSave'
@@ -19,12 +20,15 @@
     ensureRawUrl,
     galleryState,
     hydrateGallery,
+    removeGalleryItem,
     type GalleryItem,
   } from './lib/gallery.svelte'
   import { haptic, playShutter, unlockAudio } from './lib/hapticsAudio'
   import {
     CATEGORY_LABELS,
+    dedupeLutEntries,
     getCuratedMatches,
+    getCustomLutEntries,
     isBwLut,
     loadLutCatalog,
     parseCubeLut,
@@ -37,14 +41,18 @@
     encodeRecipeHash,
     exportRecipeJson,
     parseRecipeJson,
+    sanitizeGradeParams,
+    sanitizeQualityParams,
   } from './lib/recipe'
   import { ScopeRenderer } from './lib/scopeRenderer'
   import { isEmissiveMode, StampRenderer } from './lib/stampRenderer'
-  import { loadCustomLuts, saveCustomLut } from './lib/storage'
+  import { loadCustomLuts, requestPersistentStorage, saveCustomLut } from './lib/storage'
   import {
     DEFAULT_GRADE,
     DEFAULT_QUALITY,
+    GRADE_LABELS,
     RESOLUTION_PRESETS,
+    STAMP_LABELS,
     type AspectGuide,
     type AssistMode,
     type AudioProfile,
@@ -57,6 +65,7 @@
     type GridMode,
     type LutEntry,
     type Mode,
+    type RecorderState,
     type ResolutionPreset,
     type ScopeMode,
     type StampDateFormat,
@@ -70,7 +79,7 @@
     WebCodecsRecorder,
     type RecorderTelemetry,
   } from './lib/webcodecsRecorder'
-  import { WebGLPipeline } from './lib/webglPipeline'
+  import { OffscreenGradePipeline, WebGLPipeline } from './lib/webglPipeline'
 
   type BootState = 'loading' | 'ready' | 'blocked' | 'nocam' | 'error'
   type ToolsTab = 'film' | 'quality'
@@ -82,14 +91,14 @@
   const BURST_OPTIONS = [4, 6, 8, 12]
   const DIAL_TICKS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5]
   const STAMP_OPTIONS: Array<[StampMode, string]> = [
-    ['off', 'Off'],
-    ['date', 'Date'],
-    ['datetime', 'Date+'],
-    ['timecode', 'TC'],
-    ['camcorder', 'DV'],
-    ['vhs', 'VHS'],
-    ['filmframe', '35mm'],
-    ['cine', 'Cine'],
+    ['off', STAMP_LABELS.off],
+    ['date', STAMP_LABELS.date],
+    ['datetime', STAMP_LABELS.datetime],
+    ['timecode', STAMP_LABELS.timecode],
+    ['camcorder', STAMP_LABELS.camcorder],
+    ['vhs', STAMP_LABELS.vhs],
+    ['filmframe', STAMP_LABELS.filmframe],
+    ['cine', STAMP_LABELS.cine],
   ]
   const DATE_FORMAT_OPTIONS: Array<[StampDateFormat, string]> = [
     ['ymd', "'YY MM DD"],
@@ -122,7 +131,6 @@
     ['off', 'Off'],
     ['thirds', '3×3'],
     ['crosshair', 'Cross'],
-    ['golden', 'Golden'],
     ['rangefinder', 'RF'],
   ]
   const ASSIST_OPTIONS: Array<[AssistMode, string]> = [
@@ -186,14 +194,18 @@
     denoise: isMobile ? 0 : DEFAULT_QUALITY.denoise,
     sharpness: isMobile ? 0 : DEFAULT_QUALITY.sharpness,
   })
-  let fitFrame = $state(false)
+  let fitFrame = $state(true)
   let gridMode: GridMode = $state('off')
   let aspectGuide: AspectGuide = $state('native')
   let stampMode: StampMode = $state('off')
   let stampDateFormat: StampDateFormat = $state('ymd')
   let assistMode: AssistMode = $state('off')
   let scopeMode: ScopeMode = $state('off')
-  let saveNegative = $state(false)
+  let saveOriginal = $state(true)
+  let autoReview = $state(false)
+  let showTelemetry = $state(false)
+  let filmAdvOpen = $state(false)
+  let qualityProOpen = $state(false)
 
   // Film-rate & timelapse recording
   let filmRateMode: FilmRateMode = $state('preset')
@@ -258,16 +270,24 @@
   let galleryOpen = $state(false)
   let shutterFlash = $state(false)
   let isCapturingBurst = $state(false)
+  let isCapturingPhoto = $state(false)
+  let isFinishingNd = $state(false)
 
-  // Recording state + live telemetry
+  // Recording state machine + live telemetry
+  let recState: RecorderState = $state('idle')
   let isRecording = $state(false)
   let recordingSeconds = $state(0)
+  let recordingStartedAtMs = 0
   let activeRecEngine: RecEngine = $state('')
   let recCodecLabel = $state('')
   let recDropped = $state(0)
   let recEncodedFps = $state(0)
   let webglSupported = $state(true)
   let liveFps = $state(0)
+  let cameraEpoch = 0
+  let lastPinchFeedbackMs = 0
+  let offscreenRegrader: OffscreenGradePipeline | null = null
+  const regradeStamper = new StampRenderer()
 
   let videoInputs: MediaDeviceInfo[] = $state([])
   let videoLenses: VideoLens[] = $state([])
@@ -373,7 +393,30 @@
 
   const isHorizonLevel = $derived(Math.abs(horizonRoll) < 0.5)
   const aebSupported = $derived(Boolean(uvcCaps.exposureCompensation))
-  const shutterBusy = $derived(isCapturingBurst || isCapturingAeb)
+  const shutterBusy = $derived.by(() => {
+    const rs: RecorderState = recState
+    return (
+      isCapturingBurst ||
+      isCapturingAeb ||
+      isCapturingPhoto ||
+      isFinishingNd ||
+      rs === 'starting' ||
+      rs === 'stopping'
+    )
+  })
+  const recBusy = $derived.by(() => {
+    const rs: RecorderState = recState
+    return isRecording || rs === 'starting' || rs === 'stopping'
+  })
+  const transientCaptureArmed = $derived(doubleActive || ndActive || isCapturingAeb || isCapturingBurst)
+  const modeKanji = $derived.by(() => {
+    const m: Mode = mode
+    return isRecording ? '録画' : m === 'video' ? '動画' : '静止'
+  })
+  const modeAriaLabel = $derived.by(() => {
+    const m: Mode = mode
+    return isRecording ? 'Recording video' : m === 'video' ? 'Video standby' : 'Still photo mode'
+  })
 
   function activePreset(): ResolutionPreset {
     return RESOLUTION_PRESETS[selectedPresetIndex] ?? RESOLUTION_PRESETS[2]
@@ -404,15 +447,22 @@
 
   function applyRecipe(payload: NonNullable<ReturnType<typeof decodeRecipeHash>>) {
     const g = payload.grade
-    grade = {
+    const nextLutId = payload.lutId ?? g.lutId ?? null
+    const lutExists = !nextLutId || allLuts.some((l) => l.id === nextLutId)
+    grade = sanitizeGradeParams({
       ...DEFAULT_GRADE,
       ...g,
-      lutId: payload.lutId ?? g.lutId ?? null,
-    }
+      lutId: lutExists ? nextLutId : null,
+    })
     stampMode = payload.stampMode
     if (payload.stampDateFormat) stampDateFormat = payload.stampDateFormat
-    setNote(`Loaded recipe: ${payload.name}`, 2400)
-    announce(`Loaded recipe ${payload.name}`)
+    if (!lutExists) {
+      setNote(`Loaded "${payload.name}" (missing custom LUT)`, 3000)
+      announce(`Loaded recipe ${payload.name}, custom LUT missing`)
+    } else {
+      setNote(`Loaded recipe: ${payload.name}`, 2400)
+      announce(`Loaded recipe ${payload.name}`)
+    }
     pingBarrel()
   }
 
@@ -429,7 +479,10 @@
       if (typeof p.soundEnabled === 'boolean') soundEnabled = p.soundEnabled
       if (typeof p.hapticsEnabled === 'boolean') hapticsEnabled = p.hapticsEnabled
       if (typeof p.fitFrame === 'boolean') fitFrame = p.fitFrame
-      if (typeof p.saveNegative === 'boolean') saveNegative = p.saveNegative
+      if (typeof p.saveOriginal === 'boolean') saveOriginal = p.saveOriginal
+      else if (typeof p.saveNegative === 'boolean') saveOriginal = p.saveNegative
+      if (typeof p.autoReview === 'boolean') autoReview = p.autoReview
+      if (typeof p.showTelemetry === 'boolean') showTelemetry = p.showTelemetry
       if (STAMP_OPTIONS.some(([v]) => v === p.stampMode)) {
         stampMode = p.stampMode as StampMode
       }
@@ -481,10 +534,10 @@
         favorites = p.favorites.filter((x: unknown): x is string => typeof x === 'string')
       }
       if (p.quality && typeof p.quality === 'object') {
-        quality = { ...DEFAULT_QUALITY, ...p.quality }
+        quality = sanitizeQualityParams(p.quality)
       }
       if (p.grade && typeof p.grade === 'object') {
-        grade = { ...DEFAULT_GRADE, ...p.grade }
+        grade = sanitizeGradeParams(p.grade)
       }
     } catch {
       // ignore corrupted storage
@@ -511,7 +564,9 @@
       soundEnabled,
       hapticsEnabled,
       fitFrame,
-      saveNegative,
+      saveOriginal,
+      autoReview,
+      showTelemetry,
       stampMode,
       stampDateFormat,
       aspectGuide,
@@ -573,13 +628,13 @@
     p.setDoubleBlend(b, mix)
   })
 
-  // Reset transient capture states when switching away from double / nd-drag
+  // Reset transient capture states when switching away from double / nd-drag OR switching photo/video mode
   $effect(() => {
-    if (captureMode !== 'double' && doubleActive) {
+    if ((captureMode !== 'double' || mode !== 'photo') && doubleActive) {
       pipeline?.clearDoubleRef()
       doubleActive = false
     }
-    if (captureMode !== 'nd-drag' && ndActive) {
+    if ((captureMode !== 'nd-drag' || mode !== 'photo') && ndActive) {
       cancelNdDragUi()
     }
   })
@@ -621,8 +676,12 @@
     } else {
       pipeline?.setDigitalZoom(Math.max(1, clamped))
     }
-    haptic('tick', hapticsEnabled)
-    announce(`Zoom ${clamped === Math.round(clamped) ? clamped : clamped.toFixed(1)}x`)
+    const now = performance.now()
+    if (now - lastPinchFeedbackMs >= 160) {
+      lastPinchFeedbackMs = now
+      haptic('tick', hapticsEnabled)
+      announce(`Zoom ${clamped === Math.round(clamped) ? clamped : clamped.toFixed(1)}x`)
+    }
   }
 
   function touchDist(a: Touch, b: Touch): number {
@@ -647,20 +706,24 @@
     if (e.touches.length < 2) pinchStartDist = 0
   }
 
-  function syncStamp() {
+  function syncStamp(overrideNow?: Date) {
     const p = pipeline
     if (!p) return
+    const recSec = isRecording && recordingStartedAtMs > 0
+      ? Math.max(0, (performance.now() - recordingStartedAtMs) / 1000)
+      : recordingSeconds
     const changed = stamper.render({
       mode: stampMode,
       width: streamStats.width || 1280,
       height: streamStats.height || 720,
       isRecording,
-      recordingSeconds,
+      recordingSeconds: recSec,
       frameCount: galleryCount,
       stockName: activeLutEntry?.name,
       fps: streamStats.fps || activePreset().frameRate,
       isBw: isBwLut(activeLutEntry),
       dateFormat: stampDateFormat,
+      now: overrideNow ?? new Date(),
     })
     if (changed) {
       p.uploadStamp(stamper.getCanvas(), stampMode !== 'off', isEmissiveMode(stampMode))
@@ -682,10 +745,13 @@
     syncStamp()
   })
 
-  // Only tick the 1s stamp refresh when a burn-in stamp is active and tab is visible
+  // Tick stamp refresh smoothly (~12Hz during active timecode/DV/VHS recording, 1Hz otherwise)
   $effect(() => {
     const activeStamp = stampMode !== 'off'
     const ready = bootState === 'ready'
+    const needsFrames =
+      isRecording &&
+      (stampMode === 'timecode' || stampMode === 'camcorder' || stampMode === 'vhs')
     if (!ready || !activeStamp) {
       window.clearInterval(stampTimer)
       stampTimer = undefined
@@ -693,15 +759,14 @@
     }
     stampTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') syncStamp()
-    }, 1000)
+    }, needsFrames ? 83 : 1000)
     return () => {
       window.clearInterval(stampTimer)
       stampTimer = undefined
     }
   })
 
-  // Live scopes drawn synchronously right after pipeline.renderFrame(...) in the same rAF turn
-  // so preserveDrawingBuffer: false never leaves cleared transparent (0,0,0,0) pixels.
+  // Live scopes sampled cleanly via renderForScope (assist-free, split-free, flat-open)
   $effect(() => {
     const sMode = scopeMode
     const ready = bootState === 'ready'
@@ -714,11 +779,20 @@
     if (!ready || !p || sMode === 'off' || pausedForTurbo) return
 
     const drawScopeSample = (now: number) => {
-      if (document.visibilityState === 'visible' && videoEl && canvasEl && scopeCanvasEl) {
+      if (
+        document.visibilityState === 'visible' &&
+        videoEl &&
+        canvasEl &&
+        scopeCanvasEl &&
+        !isCapturingPhoto &&
+        !isCapturingBurst &&
+        !isCapturingAeb
+      ) {
         if (now - lastScopeDrawMs >= 100) {
           lastScopeDrawMs = now
-          p.renderFrame(videoEl, false)
-          scopeRenderer.render(canvasEl, scopeCanvasEl, sMode)
+          p.renderForScope(videoEl, (srcCanvas) => {
+            if (scopeCanvasEl) scopeRenderer.render(srcCanvas, scopeCanvasEl, sMode)
+          })
         }
       }
       scopeRafId = requestAnimationFrame(drawScopeSample)
@@ -798,7 +872,7 @@
     }
   }
 
-  // Non-blocking async thumbnail generation (2 LUTs per rAF slice after drawer slides open)
+  // Non-blocking async thumbnail generation (reads existing IDs untracked so batches never restart the effect!)
   $effect(() => {
     const open = stocksOpen
     const ready = bootState === 'ready'
@@ -812,12 +886,13 @@
       return
     }
 
+    const existingIds = new Set(untrack(() => Object.keys(thumbUrls)))
     stopThumbJob()
     cancelThumbs = scheduleThumbnailBatch({
       video: v,
       mirror,
       luts: list,
-      existing: thumbUrls,
+      existingIds,
       delayMs: 180,
       onBatch: (chunk) => {
         thumbUrls = { ...thumbUrls, ...chunk }
@@ -876,7 +951,7 @@
       pipeline.setAssistMode(assistMode)
       pipeline.setDoubleBlend(doubleBlend, doubleMix)
       pipeline.setDigitalZoom(uvcCaps.zoom ? 1 : zoomValue)
-      pipeline.triggerOpenAnimation(hasBootedCamera ? 620 : 860)
+      pipeline.triggerOpenAnimation()
       hasBootedCamera = true
       pipeline.startRenderLoop(videoEl)
       syncStamp()
@@ -884,18 +959,28 @@
   }
 
   async function ensureAudioStarted(profile = audioProfile): Promise<MediaStreamTrack | null> {
-    camera.stopAudio()
     const track = await audioEngine.start(profile, windCut)
+    await audioEngine.resume()
     audioRunning = audioEngine.isRunning()
     return track
   }
 
   async function startCamera(preserveDevice = true) {
+    const myEpoch = ++cameraEpoch
     destroyPipeline()
     doubleActive = false
     cancelNdDragUi()
     bootState = 'loading'
     message = 'Starting camera'
+
+    camera.setOnTrackEnded(() => {
+      if (myEpoch !== cameraEpoch) return
+      if (recBusy) void stopRecording()
+      setNote('Camera disconnected — reconnecting', 2600)
+      if (document.visibilityState === 'visible') {
+        void startCamera(true)
+      }
+    })
 
     try {
       const stream = await camera.startVideo({
@@ -904,8 +989,14 @@
         preset: activePreset(),
       })
 
+      if (myEpoch !== cameraEpoch) {
+        for (const t of stream.getTracks()) t.stop()
+        return
+      }
+
       videoInputs = await camera.listVideoDevices()
       videoLenses = await camera.listVideoLenses()
+      if (myEpoch !== cameraEpoch) return
       if (videoInputs.length === 0) {
         camera.stopVideo()
         bootState = 'nocam'
@@ -974,8 +1065,8 @@
   }
 
   async function selectLens(lens: VideoLens) {
-    if (isRecording) {
-      setNote('Stop recording first')
+    if (recBusy || transientCaptureArmed) {
+      setNote(recBusy ? 'Stop recording first' : 'Finish active capture first')
       return
     }
     if (lens.deviceId === currentDeviceId) return
@@ -990,8 +1081,8 @@
 
   async function switchCamera() {
     if (bootState !== 'ready') return
-    if (isRecording) {
-      setNote('Stop recording first')
+    if (recBusy || transientCaptureArmed) {
+      setNote(recBusy ? 'Stop recording first' : 'Finish active capture first')
       return
     }
     haptic('tap', hapticsEnabled)
@@ -1013,13 +1104,14 @@
   }
 
   async function changeResolution(index: number) {
-    if (isRecording) {
-      setNote('Stop recording first')
+    if (recBusy || transientCaptureArmed) {
+      setNote(recBusy ? 'Stop recording first' : 'Finish active capture first')
       return
     }
     selectedPresetIndex = index
     if (bootState !== 'ready') return
-    const ok = await camera.applyResolution(activePreset())
+    const target = activePreset()
+    const ok = await camera.applyResolution(target)
     if (ok) {
       await tick()
       streamStats = camera.getStreamStats()
@@ -1100,14 +1192,21 @@
   }
 
   function handleDeviceOrientation(e: DeviceOrientationEvent) {
+    const rad = Math.PI / 180
+    const beta = (e.beta ?? 0) * rad
+    const gamma = (e.gamma ?? 0) * rad
+    // Upright-safe horizon roll projection (avoids gamma blow-up when phone is held vertically)
+    let rollRad = Math.atan2(Math.cos(beta) * Math.sin(gamma), Math.sin(beta))
     const angle = window.screen?.orientation?.angle ?? 0
-    const gamma = e.gamma ?? 0
-    const beta = e.beta ?? 0
-    let roll = gamma
-    if (angle === 90) roll = -beta
-    else if (angle === -90 || angle === 270) roll = beta
-    else if (angle === 180) roll = -gamma
-    horizonRoll = Math.max(-45, Math.min(45, roll))
+    if (angle === 90) rollRad -= Math.PI / 2
+    else if (angle === -90 || angle === 270) rollRad += Math.PI / 2
+    else if (angle === 180) rollRad += Math.PI
+    // Normalize to [-90, 90] and clamp to [-45, 45]
+    let rollDeg = ((rollRad * 180) / Math.PI) % 360
+    if (rollDeg > 180) rollDeg -= 360
+    if (rollDeg < -180) rollDeg += 360
+    if (Math.abs(rollDeg) > 90) rollDeg = rollDeg > 0 ? 180 - rollDeg : -180 - rollDeg
+    horizonRoll = Math.max(-45, Math.min(45, rollDeg))
   }
 
   async function toggleHorizon() {
@@ -1163,6 +1262,14 @@
     }
   }
 
+  async function autoWriteIfFolderPicked(blob: Blob, filename: string): Promise<string | null> {
+    if (!saveFolderName) return null
+    const res = await saveBlobToActiveFolder(blob, filename)
+    if (res.ok) return res.folderName
+    setNote(`Folder write failed: ${res.reason}`, 2600)
+    return null
+  }
+
   async function finalizeAndSavePhoto(
     blob: Blob,
     width: number,
@@ -1170,23 +1277,26 @@
     opts?: {
       rawBlob?: Blob
       ev?: number
+      captureEv?: number
+      isComposite?: boolean
       burstFrames?: number
       suffix?: string
       openReview?: boolean
     }
   ): Promise<GalleryItem> {
     let outBlob = blob
-    const mime = blob.type || quality.captureFormat
+    const capturedAtIso = new Date().toISOString()
+    const mime = normalizeMediaMime(blob.type || quality.captureFormat, 'image/jpeg')
     if (mime === 'image/jpeg') {
       try {
         outBlob = await injectJpegExif(blob, {
           stock: activeLutEntry?.name ?? 'Raw',
           lutId: activeLutEntry?.id ?? null,
-          ev: opts?.ev ?? grade.exposure,
+          ev: opts?.captureEv ?? opts?.ev ?? grade.exposure,
           stamp: stampMode,
           width,
           height,
-          capturedAt: new Date().toISOString(),
+          capturedAt: capturedAtIso,
           camera: streamStats.deviceLabel || undefined,
         })
       } catch {
@@ -1194,41 +1304,33 @@
       }
     }
 
-    const item = addGalleryItem(
-      'photo',
-      outBlob,
-      filenameFor('photo', mime, opts?.suffix),
-      mime,
-      {
-        lutName: activeLutEntry?.name ?? 'Raw',
-        lutId: activeLutEntry?.id ?? null,
-        width,
-        height,
-        burstFrames: opts?.burstFrames && opts.burstFrames > 1 ? opts.burstFrames : undefined,
-        rawBlob: opts?.rawBlob,
-        gradeSnapshot: $state.snapshot(grade),
-        stampMode,
-        stampDateFormat,
-        ev: opts?.ev ?? grade.exposure,
-        deviceLabel: streamStats.deviceLabel || undefined,
-      }
-    )
+    const fname = filenameFor('photo', mime, opts?.suffix)
+    const item = addGalleryItem('photo', outBlob, fname, mime, {
+      lutName: activeLutEntry?.name ?? 'Raw',
+      lutId: activeLutEntry?.id ?? null,
+      width,
+      height,
+      burstFrames: opts?.burstFrames && opts.burstFrames > 1 ? opts.burstFrames : undefined,
+      rawBlob: opts?.rawBlob,
+      gradeSnapshot: $state.snapshot(grade),
+      stampMode,
+      stampDateFormat,
+      ev: opts?.ev ?? grade.exposure,
+      captureEv: opts?.captureEv,
+      isComposite: opts?.isComposite,
+      deviceLabel: streamStats.deviceLabel || undefined,
+    })
 
-    if (opts?.openReview !== false) {
+    if (saveFolderName) {
+      const folder = await autoWriteIfFolderPicked(outBlob, fname)
+      if (folder) setNote(`Saved to ${folder}`, 1800)
+    }
+
+    if (opts?.openReview === true || (opts?.openReview === undefined && autoReview)) {
       reviewItem = item
       reviewOpen = true
     }
     return item
-  }
-
-  async function maybeCaptureRaw(): Promise<Blob | undefined> {
-    if (!saveNegative || !pipeline || !webglSupported) return undefined
-    try {
-      const raw = await pipeline.captureRawFrame(quality.captureFormat, quality.captureQuality)
-      return raw ?? undefined
-    } catch {
-      return undefined
-    }
   }
 
   function clearNdTimers() {
@@ -1248,21 +1350,29 @@
   }
 
   async function finishNdDragCapture() {
-    if (!pipeline || !ndActive) return
+    if (!pipeline || !ndActive || isFinishingNd) return
+    isFinishingNd = true
     clearNdTimers()
-    const rawBlob = await maybeCaptureRaw()
-    const blob = await pipeline.finishNdDrag(quality.captureFormat, quality.captureQuality)
-    ndActive = false
-    ndElapsed = 0
-    if (!blob) return
-    triggerCaptureFeedback('photo')
-    await finalizeAndSavePhoto(
-      blob,
-      streamStats.width || canvasEl?.width || 1280,
-      streamStats.height || canvasEl?.height || 720,
-      { rawBlob, suffix: `nd${ndDurationSec}s` }
-    )
-    setNote(`ND ${ndDurationSec}s saved`)
+    try {
+      const res = await pipeline.captureWithOriginal(videoEl!, {
+        mode: 'nd-drag',
+        captureOriginal: saveOriginal,
+        format: quality.captureFormat,
+        quality: quality.captureQuality,
+      })
+      ndActive = false
+      ndElapsed = 0
+      if (!res) return
+      triggerCaptureFeedback('photo')
+      await finalizeAndSavePhoto(res.print, res.width, res.height, {
+        rawBlob: res.original,
+        isComposite: res.isComposite,
+        suffix: `nd${ndDurationSec}s`,
+      })
+      if (!saveFolderName) setNote(`ND ${ndDurationSec}s saved`)
+    } finally {
+      isFinishingNd = false
+    }
   }
 
   function startNdDragCapture() {
@@ -1293,42 +1403,46 @@
     const originalEv = uvcCaps.exposureCompensation?.value ?? 0
     const steps = [-2, 0, 2]
     let lastItem: GalleryItem | null = null
+    let appliedCount = 0
     try {
-      for (const ev of steps) {
-        await camera.captureAebStep(ev)
-        const rawBlob = await maybeCaptureRaw()
-        let blob: Blob | null = null
-        let width = videoEl.videoWidth
-        let height = videoEl.videoHeight
+      const bracketRes = await camera.captureAebBracket(steps, async (ev) => {
+        appliedCount += 1
         if (webglSupported && pipeline) {
-          const res = await pipeline.captureSingleFrame(
-            videoEl,
-            quality.captureFormat,
-            quality.captureQuality
-          )
+          const res = await pipeline.captureWithOriginal(videoEl!, {
+            mode: 'normal',
+            captureOriginal: saveOriginal,
+            format: quality.captureFormat,
+            quality: quality.captureQuality,
+          })
           if (res) {
-            blob = res.blob
-            width = res.width
-            height = res.height
+            triggerCaptureFeedback('photo')
+            lastItem = await finalizeAndSavePhoto(res.print, res.width, res.height, {
+              rawBlob: res.original,
+              ev: grade.exposure,
+              captureEv: ev,
+              suffix: `aeb${ev > 0 ? `+${ev}` : ev}`,
+              openReview: false,
+            })
           }
         }
-        if (blob) {
-          triggerCaptureFeedback('photo')
-          lastItem = await finalizeAndSavePhoto(blob, width, height, {
-            rawBlob,
-            ev,
-            suffix: `aeb${ev > 0 ? `+${ev}` : ev}`,
-            openReview: false,
-          })
+      })
+      const verifiedCount = bracketRes.steps.filter((s) => s.applied).length
+      if (verifiedCount === 0 || appliedCount === 0) {
+        setNote('AEB failed — camera ignored exposure bias', 2800)
+      } else if (lastItem) {
+        if (autoReview) {
+          reviewItem = lastItem
+          reviewOpen = true
         }
+        setNote(
+          bracketRes.failed
+            ? `AEB ${verifiedCount}/3 saved (partial)`
+            : 'AEB 3f saved (-2/0/+2)',
+          2400
+        )
       }
-      if (lastItem) {
-        reviewItem = lastItem
-        reviewOpen = true
-        setNote('AEB 3f saved (-2/0/+2)')
-      }
+      void originalEv
     } finally {
-      await camera.captureAebStep(originalEv)
       uvcCaps = camera.getCapabilities()
       isCapturingAeb = false
     }
@@ -1340,7 +1454,7 @@
 
     // Optical double-exposure workflow
     if (captureMode === 'double' && webglSupported && pipeline) {
-      if (!doubleActive) {
+      if (!doubleActive || !pipeline.isDoubleActive()) {
         const ok = pipeline.captureDoubleRef()
         if (ok) {
           doubleActive = true
@@ -1348,23 +1462,32 @@
           haptic('shutter', hapticsEnabled)
           setNote('EXP 1/2 locked — shoot 2nd frame')
         } else {
+          doubleActive = false
           setNote('Could not capture ref')
         }
         return
       }
-      const rawBlob = await maybeCaptureRaw()
-      const blob = await pipeline.captureDoubleFrame(quality.captureFormat, quality.captureQuality)
-      pipeline.clearDoubleRef()
-      doubleActive = false
-      if (!blob) return
-      triggerCaptureFeedback('photo')
-      await finalizeAndSavePhoto(
-        blob,
-        streamStats.width || canvasEl?.width || 1280,
-        streamStats.height || canvasEl?.height || 720,
-        { rawBlob, suffix: '2x' }
-      )
-      setNote('Double exposure saved')
+      isCapturingPhoto = true
+      try {
+        const res = await pipeline.captureWithOriginal(videoEl, {
+          mode: 'double',
+          captureOriginal: saveOriginal,
+          format: quality.captureFormat,
+          quality: quality.captureQuality,
+        })
+        pipeline.clearDoubleRef()
+        doubleActive = false
+        if (!res) return
+        triggerCaptureFeedback('photo')
+        await finalizeAndSavePhoto(res.print, res.width, res.height, {
+          rawBlob: res.original,
+          isComposite: res.isComposite,
+          suffix: '2x',
+        })
+        if (!saveFolderName) setNote('Double exposure saved')
+      } finally {
+        isCapturingPhoto = false
+      }
       return
     }
 
@@ -1381,6 +1504,7 @@
       return
     }
 
+    isCapturingPhoto = true
     const useScreenFlash = flashMode !== 'off'
     if (useScreenFlash) {
       flashScreenActive = true
@@ -1389,24 +1513,27 @@
 
     let blob: Blob | null = null
     let rawBlob: Blob | undefined
+    let isComposite = false
     let width = videoEl.videoWidth
     let height = videoEl.videoHeight
     let frames = 1
 
     try {
-      rawBlob = await maybeCaptureRaw()
       if (webglSupported && pipeline) {
         if (quality.burstEnabled) {
           isCapturingBurst = true
           try {
-            const res = await pipeline.captureBurstFrame(
-              videoEl,
-              quality.burstFrames,
-              quality.captureFormat,
-              quality.captureQuality
-            )
+            const res = await pipeline.captureWithOriginal(videoEl, {
+              mode: 'burst',
+              burstFrames: quality.burstFrames,
+              captureOriginal: saveOriginal,
+              format: quality.captureFormat,
+              quality: quality.captureQuality,
+            })
             if (res) {
-              blob = res.blob
+              blob = res.print
+              rawBlob = res.original
+              isComposite = res.isComposite
               width = res.width
               height = res.height
               frames = res.frames
@@ -1415,13 +1542,16 @@
             isCapturingBurst = false
           }
         } else {
-          const res = await pipeline.captureSingleFrame(
-            videoEl,
-            quality.captureFormat,
-            quality.captureQuality
-          )
+          const res = await pipeline.captureWithOriginal(videoEl, {
+            mode: 'normal',
+            captureOriginal: saveOriginal,
+            format: quality.captureFormat,
+            quality: quality.captureQuality,
+          })
           if (res) {
-            blob = res.blob
+            blob = res.print
+            rawBlob = res.original
+            isComposite = res.isComposite
             width = res.width
             height = res.height
           }
@@ -1447,15 +1577,17 @@
       }
     } finally {
       if (useScreenFlash) flashScreenActive = false
+      isCapturingPhoto = false
     }
 
     if (!blob) return
     triggerCaptureFeedback('photo')
     await finalizeAndSavePhoto(blob, width, height, {
       rawBlob,
+      isComposite,
       burstFrames: frames,
     })
-    if (frames > 1) setNote(`${frames}f stack`)
+    if (frames > 1 && !saveFolderName) setNote(`${frames}f stack`)
   }
 
   function clearDoubleExposure() {
@@ -1511,32 +1643,54 @@
       }
     }
 
-    if (canvasEl) rec.submitFrame(canvasEl)
+    // Force one clean recording-mode render (assists/split/glass OFF) BEFORE submitting frame 0!
+    if (pipeline && canvasEl) {
+      pipeline.renderFrame(video, true, { allowSplit: false, allowAssist: false, flatOpen: true })
+      rec.submitFrame(canvasEl)
+    }
     schedule()
   }
 
   function beginRecordingUi(engine: RecEngine, codecLabel: string) {
+    recState = 'recording'
     isRecording = true
     activeRecEngine = engine
     recCodecLabel = codecLabel
     recDropped = 0
     recEncodedFps = 0
     recordingSeconds = 0
+    recordingStartedAtMs = performance.now()
     reviewOpen = false
+    galleryOpen = false
     pipeline?.setRecordingMode(true, isMobile)
     triggerCaptureFeedback('video-start')
     announce('Recording started')
     recordingInterval = window.setInterval(() => (recordingSeconds += 1), 1000)
+    // Timelapse caps wall clock generously based on interval (up to 10 min) so 60s interval gets real frames
     const limitMs =
-      filmRateMode === 'timelapse' ? maxVideoSeconds * 1000 * 10 : maxVideoSeconds * 1000
+      filmRateMode === 'timelapse'
+        ? Math.min(600_000, Math.max(maxVideoSeconds * 1000, maxVideoSeconds * timelapseIntervalSec * 1000))
+        : maxVideoSeconds * 1000
     autoStopTimeout = window.setTimeout(() => void stopRecording(), limitMs)
+  }
+
+  function abortRecordingUi(reason: string) {
+    stopWcFrameLoop()
+    clearRecordingTimers()
+    isRecording = false
+    recState = 'idle'
+    activeRecEngine = ''
+    recordingStartedAtMs = 0
+    pipeline?.setRecordingMode(false, isMobile)
+    triggerCaptureFeedback('video-stop')
+    setNote(reason, 3000)
+    announce(reason)
   }
 
   function startMediaRecorderFallback(
     recWidth: number,
     recHeight: number,
     fps: number,
-    directVideoTrack: MediaStreamTrack | null,
     audioTrack: MediaStreamTrack | null
   ): boolean {
     if (!canvasEl) return false
@@ -1546,33 +1700,34 @@
       fps,
       width: recWidth,
       height: recHeight,
-      directVideoTrack,
+      directVideoTrack: null, // One truthful canvas path — never raw-track bypass
       quality: quality.captureQuality,
       onStop: (result) => {
         clearRecordingTimers()
         isRecording = false
+        recState = 'idle'
         activeRecEngine = ''
+        recordingStartedAtMs = 0
         pipeline?.setRecordingMode(false, isMobile)
         triggerCaptureFeedback('video-stop')
         announce('Recording stopped')
         if (!result) return
         const cleanMime = normalizeMediaMime(result.mime, 'video/mp4')
-        reviewItem = addGalleryItem(
-          'video',
-          result.blob,
-          filenameFor('video', cleanMime),
-          cleanMime,
-          {
-            lutName: activeLutEntry?.name ?? 'Raw',
-            lutId: activeLutEntry?.id ?? null,
-            width: recWidth,
-            height: recHeight,
-            stampMode,
-            stampDateFormat,
-            deviceLabel: streamStats.deviceLabel || undefined,
-          }
-        )
-        reviewOpen = true
+        const fname = filenameFor('video', cleanMime)
+        const item = addGalleryItem('video', result.blob, fname, cleanMime, {
+          lutName: activeLutEntry?.name ?? 'Raw',
+          lutId: activeLutEntry?.id ?? null,
+          width: recWidth,
+          height: recHeight,
+          stampMode,
+          stampDateFormat,
+          deviceLabel: streamStats.deviceLabel || undefined,
+        })
+        if (saveFolderName) void autoWriteIfFolderPicked(result.blob, fname)
+        if (autoReview) {
+          reviewItem = item
+          reviewOpen = true
+        }
         setNote(
           cleanMime === 'video/mp4'
             ? 'Saved MP4 (H.264)'
@@ -1583,46 +1738,41 @@
     })
     if (ok) {
       beginRecordingUi('MR', recorder.getMimeType().includes('mp4') ? 'MP4' : 'WebM')
+    } else {
+      recState = 'idle'
     }
     return ok
   }
 
   async function startRecording() {
-    if (bootState !== 'ready' || !canvasEl || !videoEl || isRecording) return
+    if (bootState !== 'ready' || !canvasEl || !videoEl || recBusy) return
     unlockAudio()
+    recState = 'starting'
 
-    const fps = streamStats.fps || activePreset().frameRate
-    const rawTrack = camera.getVideoTrack()
+    // If user enabled mic, make sure AudioEngine is actually started & running before recording
     const wantsAudio = audioEnabled && filmRateMode !== 'timelapse'
-    const audioTrack = wantsAudio
-      ? (audioEngine.getProcessedTrack() ?? audioEngine.getRawTrack())
-      : null
-
-    // Keep direct raw hardware track bypass when pipeline is completely neutral
-    const directVideoTrack =
-      pipeline &&
-      pipeline.isNeutral() &&
-      filmRateMode === 'preset' &&
-      stampMode === 'off' &&
-      rawTrack
-        ? rawTrack
-        : null
-
-    const recWidth = directVideoTrack
-      ? streamStats.width || canvasEl.width
-      : canvasEl.width || streamStats.width
-    const recHeight = directVideoTrack
-      ? streamStats.height || canvasEl.height
-      : canvasEl.height || streamStats.height
-
-    if (directVideoTrack) {
-      if (!startMediaRecorderFallback(recWidth, recHeight, fps, directVideoTrack, audioTrack)) {
-        setNote('Recording unavailable')
+    let audioTrack: MediaStreamTrack | null = null
+    if (wantsAudio) {
+      try {
+        if (!audioEngine.isRunning()) {
+          audioTrack = await ensureAudioStarted(audioProfile)
+        } else {
+          await audioEngine.resume()
+          audioTrack = audioEngine.getProcessedTrack() ?? audioEngine.getRawTrack()
+        }
+      } catch {
+        audioTrack = null
       }
-      return
+      if (!audioTrack || !audioEngine.isRunning()) {
+        setNote('Mic unavailable — recording muted', 2600)
+        audioRunning = false
+        audioTrack = null
+      }
     }
 
-    // Tier 2: Probe WebCodecs + mediabunny first for graded / film-rate / timelapse recording
+    const fps = streamStats.fps || activePreset().frameRate
+    const recWidth = canvasEl.width || streamStats.width
+    const recHeight = canvasEl.height || streamStats.height
     const cadenceFps =
       filmRateMode === '16' || filmRateMode === '18' || filmRateMode === '24'
         ? Number(filmRateMode)
@@ -1630,10 +1780,12 @@
     const intervalSec = filmRateMode === 'timelapse' ? timelapseIntervalSec : undefined
     const targetFps = cadenceFps ?? fps
 
+    // One truthful canvas path: WebCodecs H.264/AAC MP4 first (probe reused!)
     try {
       const probe = await isWebCodecsRecordingSupported(recWidth, recHeight, targetFps)
       if (probe.supported) {
         const wc = new WebCodecsRecorder()
+        let errorHandled = false
         const started = await wc.start({
           canvas: canvasEl,
           width: recWidth,
@@ -1643,23 +1795,31 @@
           cadenceFps,
           intervalSec,
           isMobile,
+          probe,
           onStats: (stats: RecorderTelemetry) => {
             recDropped = stats.droppedFrames
             if (stats.elapsedSec > 0.25) {
               recEncodedFps = Math.round(stats.encodedFrames / stats.elapsedSec)
             }
           },
+          onWarning: (err) => {
+            setNote(err.message || 'Recorder warning', 2600)
+          },
           onError: () => {
-            setNote('Encoder error')
+            if (errorHandled) return
+            errorHandled = true
+            if (webcodecsRec === wc) webcodecsRec = null
+            abortRecordingUi('Recorder crashed — stopped')
           },
         })
 
-        // iOS Safari 18–25 audio gap: gracefully cancel and fall back to MediaRecorder
+        // If mic was active and WebCodecs cannot encode audio (older Safari), fall back to canvas MediaRecorder
         if (wantsAudio && audioTrack && !started.hasAudio) {
           await wc.cancel()
         } else {
           webcodecsRec = wc
-          const shortCodec = started.codec.split('.')[0]?.toUpperCase() || started.extension.toUpperCase()
+          const shortCodec =
+            started.codec.split('.')[0]?.toUpperCase() || started.extension.toUpperCase()
           beginRecordingUi('WC', shortCodec)
           startWcFrameLoop(videoEl, wc)
           return
@@ -1672,14 +1832,19 @@
       }
     }
 
-    // Fallback: existing MediaRecorder controller
-    if (!startMediaRecorderFallback(recWidth, recHeight, fps, null, audioTrack)) {
+    // Same-canvas MediaRecorder fallback (never bypasses LUT/stamps/mirroring)
+    if (cadenceFps) {
+      setNote(`Fallback recorder uses sensor ${fps}fps`, 2400)
+    }
+    if (!startMediaRecorderFallback(recWidth, recHeight, fps, audioTrack)) {
+      recState = 'idle'
       setNote('Recording unavailable')
     }
   }
 
   async function stopRecording() {
-    if (!isRecording) return
+    if (!isRecording || recState === 'stopping') return
+    recState = 'stopping'
     if (webcodecsRec) {
       const wc = webcodecsRec
       webcodecsRec = null
@@ -1691,14 +1856,17 @@
         const blob = await wc.stop()
         const stats = wc.getTelemetry()
         isRecording = false
+        recState = 'idle'
         activeRecEngine = ''
+        recordingStartedAtMs = 0
         pipeline?.setRecordingMode(false, isMobile)
         triggerCaptureFeedback('video-stop')
         announce('Recording stopped')
         const rawMime =
           blob.type || (codecLabel === 'VP09' || codecLabel === 'VP8' ? 'video/webm' : 'video/mp4')
         const mime = normalizeMediaMime(rawMime, 'video/mp4')
-        reviewItem = addGalleryItem('video', blob, filenameFor('video', mime), mime, {
+        const fname = filenameFor('video', mime)
+        const item = addGalleryItem('video', blob, fname, mime, {
           lutName: activeLutEntry?.name ?? 'Raw',
           lutId: activeLutEntry?.id ?? null,
           width: dims.width,
@@ -1707,7 +1875,11 @@
           stampDateFormat,
           deviceLabel: streamStats.deviceLabel || undefined,
         })
-        reviewOpen = true
+        if (saveFolderName) void autoWriteIfFolderPicked(blob, fname)
+        if (autoReview) {
+          reviewItem = item
+          reviewOpen = true
+        }
         const dropMsg = stats.droppedFrames > 0 ? ` · ${stats.droppedFrames} drop` : ''
         const compatNote =
           codecLabel.startsWith('AVC')
@@ -1717,10 +1889,12 @@
               : mime === 'video/webm'
                 ? 'WebM (share limited)'
                 : codecLabel
-        setNote(`Saved WC ${compatNote}${dropMsg}`, 2600)
+        setNote(`Saved ${compatNote}${dropMsg}`, 2600)
       } catch {
         isRecording = false
+        recState = 'idle'
         activeRecEngine = ''
+        recordingStartedAtMs = 0
         pipeline?.setRecordingMode(false, isMobile)
         setNote('Save failed')
       }
@@ -1787,12 +1961,12 @@
       setNote('Invalid .cube')
       return
     }
-    allLuts = [entry, ...allLuts]
+    allLuts = dedupeLutEntries([entry, ...allLuts])
     if (!lutCategories.includes('Custom')) lutCategories = ['Custom', ...lutCategories]
     selectedCategory = 'Custom'
     grade.lutId = entry.id
     if (entry.customRgb) {
-      void saveCustomLut({
+      const res = await saveCustomLut({
         id: entry.id,
         name: entry.name,
         category: entry.category,
@@ -1800,6 +1974,7 @@
         rgb: entry.customRgb,
         createdAt: Date.now(),
       })
+      if (!res.ok) setNote(`LUT save failed: ${res.reason}`, 2400)
     }
     setNote(`Imported: ${entry.name}`, 2200)
     pingBarrel()
@@ -1913,20 +2088,12 @@
     }
   }
 
-  // Non-destructive darkroom re-grade contract with GalleryView.svelte
-  async function handleRegrade(
-    item: GalleryItem,
-    opts: {
-      grade: GradeParams
-      stampMode: StampMode
-      stampDateFormat: StampDateFormat
-      lutName: string
-    }
-  ): Promise<{ blob: Blob; width: number; height: number } | null> {
-    const p = pipeline
-    const rawUrl = ensureRawUrl(item)
-    if (!p || !rawUrl) return null
+  function getOffscreenRegrader(): OffscreenGradePipeline {
+    if (!offscreenRegrader) offscreenRegrader = new OffscreenGradePipeline()
+    return offscreenRegrader
+  }
 
+  async function loadImageForRegrade(rawUrl: string): Promise<HTMLImageElement | null> {
     const img = new Image()
     img.crossOrigin = 'anonymous'
     img.src = rawUrl
@@ -1937,56 +2104,124 @@
           return
         }
         img.onload = () => resolve()
-        img.onerror = () => reject(new Error('Raw load failed'))
+        img.onerror = () => reject(new Error('Original load failed'))
       })
+      return img
     } catch {
       return null
     }
+  }
 
-    const savedGrade = $state.snapshot(grade)
-    const savedQuality = $state.snapshot(quality)
-    const savedLut = activeLutEntry
-    const savedSplit = { enabled: splitCompare, pos: splitPos }
+  // Live offscreen darkroom preview (never resizes or mutates the live camera canvas)
+  async function handlePreviewRegrade(
+    item: GalleryItem,
+    draftGrade: GradeParams,
+    draftStamp: StampMode
+  ): Promise<string | null> {
+    const rawUrl = ensureRawUrl(item)
+    if (!rawUrl) return null
+    const img = await loadImageForRegrade(rawUrl)
+    if (!img) return null
+    const targetLut = draftGrade.lutId
+      ? allLuts.find((l) => l.id === draftGrade.lutId) ?? null
+      : null
+    const maxEdge = 960
+    const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight))
+    const pw = Math.max(1, Math.round(img.naturalWidth * scale))
+    const ph = Math.max(1, Math.round(img.naturalHeight * scale))
+    regradeStamper.resetKey()
+    regradeStamper.render({
+      mode: draftStamp,
+      width: pw,
+      height: ph,
+      isRecording: false,
+      recordingSeconds: 0,
+      frameCount: galleryCount,
+      stockName: targetLut?.name ?? item.lutName,
+      fps: streamStats.fps || activePreset().frameRate,
+      isBw: isBwLut(targetLut),
+      dateFormat: item.stampDateFormat ?? stampDateFormat,
+      now: new Date(item.timestamp),
+    })
+    const res = await getOffscreenRegrader().render(img, draftGrade, {
+      lut: targetLut,
+      stampCanvas: draftStamp !== 'off' ? regradeStamper.getCanvas() : null,
+      stampEmissive: isEmissiveMode(draftStamp),
+      maxEdge,
+      format: 'image/jpeg',
+      quality: 0.86,
+    })
+    return res ? URL.createObjectURL(res.blob) : null
+  }
+
+  // Non-destructive darkroom re-grade contract with GalleryView.svelte (isolated offscreen pipeline + EXIF + original timestamp)
+  async function handleRegrade(
+    item: GalleryItem,
+    opts: {
+      grade: GradeParams
+      stampMode: StampMode
+      stampDateFormat: StampDateFormat
+      lutName: string
+    }
+  ): Promise<{ blob: Blob; width: number; height: number } | null> {
+    if (recBusy) {
+      setNote('Stop recording before re-grading')
+      return null
+    }
+    const rawUrl = ensureRawUrl(item)
+    if (!rawUrl) return null
+    const img = await loadImageForRegrade(rawUrl)
+    if (!img) return null
 
     const targetLut = opts.grade.lutId
       ? allLuts.find((l) => l.id === opts.grade.lutId) ?? null
       : null
+    const capturedAtDate = new Date(item.timestamp)
 
-    try {
-      p.setState(opts.grade, savedQuality, { enabled: false, pos: 0.5 })
-      p.setLut(targetLut)
-      stamper.resetKey()
-      stamper.render({
-        mode: opts.stampMode,
-        width: img.naturalWidth,
-        height: img.naturalHeight,
-        isRecording: false,
-        recordingSeconds: 0,
-        frameCount: galleryCount,
-        stockName: targetLut?.name ?? opts.lutName,
-        fps: streamStats.fps || activePreset().frameRate,
-        isBw: isBwLut(targetLut),
-        dateFormat: opts.stampDateFormat,
-      })
-      p.uploadStamp(
-        stamper.getCanvas(),
-        opts.stampMode !== 'off',
-        isEmissiveMode(opts.stampMode)
-      )
+    regradeStamper.resetKey()
+    regradeStamper.render({
+      mode: opts.stampMode,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      isRecording: false,
+      recordingSeconds: 0,
+      frameCount: galleryCount,
+      stockName: targetLut?.name ?? opts.lutName,
+      fps: streamStats.fps || activePreset().frameRate,
+      isBw: isBwLut(targetLut),
+      dateFormat: opts.stampDateFormat,
+      now: capturedAtDate,
+    })
 
-      const blob = await p.gradeImageToBlob(
-        img,
-        savedQuality.captureFormat,
-        savedQuality.captureQuality
-      )
-      if (!blob) return null
-      return { blob, width: img.naturalWidth, height: img.naturalHeight }
-    } finally {
-      p.setState(savedGrade, savedQuality, savedSplit)
-      p.setLut(savedLut)
-      stamper.resetKey()
-      syncStamp()
+    const savedQuality = $state.snapshot(quality)
+    const rendered = await getOffscreenRegrader().render(img, opts.grade, {
+      lut: targetLut,
+      stampCanvas: opts.stampMode !== 'off' ? regradeStamper.getCanvas() : null,
+      stampEmissive: isEmissiveMode(opts.stampMode),
+      format: savedQuality.captureFormat,
+      quality: savedQuality.captureQuality,
+    })
+    if (!rendered) return null
+
+    let outBlob = rendered.blob
+    const outMime = normalizeMediaMime(outBlob.type || savedQuality.captureFormat, 'image/jpeg')
+    if (outMime === 'image/jpeg') {
+      try {
+        outBlob = await injectJpegExif(outBlob, {
+          stock: targetLut?.name ?? opts.lutName,
+          lutId: targetLut?.id ?? null,
+          ev: item.captureEv ?? opts.grade.exposure,
+          stamp: opts.stampMode,
+          width: rendered.width,
+          height: rendered.height,
+          capturedAt: capturedAtDate.toISOString(),
+          camera: item.deviceLabel || undefined,
+        })
+      } catch {
+        // leave un-EXIFed if injection fails
+      }
     }
+    return { blob: outBlob, width: rendered.width, height: rendered.height }
   }
 
   async function downloadCapture(item: GalleryItem | null) {
@@ -1994,6 +2229,8 @@
     const outcome = await saveBlobToDisk(item.blob, item.filename, item.url)
     if (outcome === 'folder') {
       setNote(`Saved to ${saveFolderName ?? 'folder'}`, 1800)
+    } else if (outcome === 'download') {
+      setNote('Downloaded', 1600)
     } else if (outcome === 'error') {
       setNote('Save failed', 2000)
     }
@@ -2004,14 +2241,26 @@
     const outcome = await shareMediaFile(item.blob, item.filename, item.mime)
     if (outcome === 'unsupported') {
       setNote('Sharing unavailable — use Download', 2200)
+    } else if (outcome === 'failed') {
+      setNote('Share failed', 2200)
     }
+  }
+
+  async function retakeReviewItem() {
+    const target = reviewItem
+    reviewOpen = false
+    reviewItem = null
+    if (!target) return
+    const res = await removeGalleryItem(target.id)
+    if (!res.ok) setNote(`Delete failed: ${res.reason}`, 2400)
+    else setNote('Discarded shot', 1400)
   }
 
   async function chooseSaveFolder() {
     const picked = await pickSaveFolder()
     if (picked) {
       saveFolderName = picked
-      setNote(`Saving direct to ${picked}`, 2200)
+      setNote(`Auto-saving captures to ${picked}`, 2400)
     }
   }
 
@@ -2117,6 +2366,7 @@
       return
     }
     if (event.defaultPrevented || bootState !== 'ready' || galleryOpen || reviewOpen) return
+    if (event.metaKey || event.ctrlKey || event.altKey) return
     const target = event.target as HTMLElement | null
     if (
       target &&
@@ -2131,6 +2381,7 @@
       event.preventDefault()
       runPrimaryAction()
     } else if (event.key.toLowerCase() === 'v') {
+      if (recBusy) return
       event.preventDefault()
       mode = mode === 'photo' ? 'video' : 'photo'
     } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
@@ -2183,31 +2434,44 @@
 
   onMount(async () => {
     window.addEventListener('pointerdown', handleFirstGesture, { passive: true })
+    window.addEventListener('keydown', handleFirstGesture, { passive: true })
     loadSettings()
     void hydrateGallery()
+    void requestPersistentStorage()
 
     // Check URL hash for a shared film recipe (applied once LUT catalog loads)
     pendingRecipePayload = decodeRecipeHash(location.hash)
 
-    const lutTask = loadLutCatalog()
-      .then(async (cat) => {
-        const storedCustom = await loadCustomLuts()
-        const customEntries: LutEntry[] = []
-        for (const rec of storedCustom) {
-          const entry = registerCustomLut(rec)
-          if (entry) customEntries.push(entry)
-        }
-        allLuts = customEntries.length > 0 ? [...customEntries, ...cat.entries] : cat.entries
-        lutCategories =
-          customEntries.length > 0 && !cat.categories.includes('Custom')
-            ? ['Custom', ...cat.categories]
-            : cat.categories
-        if (pendingRecipePayload) {
-          applyRecipe(pendingRecipePayload)
-          pendingRecipePayload = null
-        }
+    // Load custom LUTs independently so a failed catalog fetch doesn't hide user imports
+    const customTask = loadCustomLuts()
+      .then((storedCustom) => {
+        for (const rec of storedCustom) registerCustomLut(rec)
+        return getCustomLutEntries()
       })
-      .catch(() => setNote('LUT pack failed'))
+      .catch(() => [] as LutEntry[])
+
+    const lutTask = Promise.all([
+      loadLutCatalog().catch(() => null),
+      customTask,
+    ]).then(([cat, customEntries]) => {
+      if (!cat) {
+        if (customEntries.length > 0) {
+          allLuts = dedupeLutEntries(customEntries)
+          lutCategories = ['Custom']
+        }
+        setNote('LUT pack failed — tap reload to retry', 2800)
+        return
+      }
+      allLuts = dedupeLutEntries([...customEntries, ...cat.entries])
+      lutCategories =
+        customEntries.length > 0 && !cat.categories.includes('Custom')
+          ? ['Custom', ...cat.categories]
+          : cat.categories
+      if (pendingRecipePayload) {
+        applyRecipe(pendingRecipePayload)
+        pendingRecipePayload = null
+      }
+    })
 
     await startCamera(true)
     await lutTask
@@ -2216,6 +2480,7 @@
 
   onDestroy(() => {
     window.removeEventListener('pointerdown', handleFirstGesture)
+    window.removeEventListener('keydown', handleFirstGesture)
     stopThumbJob()
     stopWcFrameLoop()
     window.clearInterval(stampTimer)
@@ -2234,6 +2499,8 @@
     if (webcodecsRec) void webcodecsRec.cancel()
     recorder.destroy()
     scopeRenderer.dispose()
+    offscreenRegrader?.destroy()
+    offscreenRegrader = null
     audioEngine.stop()
     destroyPipeline()
     camera.stopAll()
@@ -2244,18 +2511,34 @@
 <svelte:window
   onkeydown={handleKeydown}
   onvisibilitychange={() => {
-    if (document.visibilityState === 'visible') void requestWakeLock()
+    if (document.visibilityState === 'visible') {
+      void requestWakeLock()
+      // Recover frozen viewfinder on mobile tab resume
+      const track = camera.getVideoTrack()
+      if (bootState === 'ready' && (!track || track.readyState === 'ended')) {
+        void startCamera(true)
+      } else if (videoEl && videoEl.srcObject && videoEl.paused) {
+        void videoEl.play().catch(() => {})
+      }
+    }
   }}
   onfullscreenchange={() => (fullscreenActive = Boolean(document.fullscreenElement))}
 />
 
-<main class="app">
+<main
+  class="app"
+  class:sheet-open={stocksOpen || toolsOpen}
+  class:stocks-open={stocksOpen}
+  class:tools-open={toolsOpen}
+  class:is-recording={isRecording}
+>
   {#if bootState === 'ready'}
     <div
       bind:this={shellEl}
       bind:clientWidth={shellW}
       bind:clientHeight={shellH}
       class="camera-shell"
+      class:no-webgl={!webglSupported}
       class:cube-drop-active={cubeDragActive}
       role="region"
       aria-label="Camera viewfinder"
@@ -2282,7 +2565,7 @@
         </div>
       {/if}
 
-      {#if stampMode !== 'filmframe' && stampMode !== 'cine'}
+      {#if stampMode !== 'filmframe' && stampMode !== 'cine' && aspectGuide === 'native' && !splitCompare}
         <div class="bracket tl"></div>
         <div class="bracket tr"></div>
         <div class="bracket bl"></div>
@@ -2359,20 +2642,24 @@
       {/if}
     </div>
 
-    <!-- Top zone: quiet readout (left) + rare setup icons (right) -->
+    <!-- Top zone: quiet single-row readout (left) + rare setup icons (right) -->
     <header class="top-zone">
       <div class="hud-readout">
         <strong>{String(galleryCount).padStart(2, '0')}</strong>
         {#if isRecording}
-          <span class="jp-rec" aria-live="off">録画 {formatTimer(recordingSeconds)}</span>
-          <span class="rec-tel" aria-label="Recording telemetry">
-            {activeRecEngine}{recEncodedFps ? ` ${recEncodedFps}fps` : ''}{recDropped > 0 ? ` drop:${recDropped}` : ''}
+          <span class="jp-rec" aria-live="off" aria-label={modeAriaLabel}>
+            {modeKanji} {formatTimer(recordingSeconds)}
           </span>
+          {#if showTelemetry}
+            <span class="rec-tel" aria-label="Recording telemetry">
+              {activeRecEngine}{recEncodedFps ? ` ${recEncodedFps}fps` : ''}{recDropped > 0 ? ` drop:${recDropped}` : ''}
+            </span>
+          {/if}
         {:else}
-          <span class="jp-chip">静止</span>
+          <span class="jp-chip" aria-label={modeAriaLabel}>{modeKanji}</span>
         {/if}
         <span class="hud-stock">{activeLutEntry ? activeLutEntry.name : 'Raw'}</span>
-        {#if !isRecording && streamStats.height}
+        {#if showTelemetry && !isRecording && streamStats.height}
           <span class="hud-fps">{streamStats.height}p {liveFps || streamStats.fps || ''}fps</span>
         {/if}
         {#if audioEnabled && audioRunning}
@@ -2384,16 +2671,16 @@
             <span class="vu-clip" class:clipped={audioClipped} aria-hidden="true"></span>
           </div>
         {/if}
-        {#if videoInputs.length > 1}
+        {#if videoInputs.length > 1 && videoLenses.length < 2}
           <button
             class="icon-btn hud-switch-btn"
             type="button"
-            aria-disabled={isRecording}
+            aria-disabled={recBusy}
             onclick={switchCamera}
-            title={isRecording ? 'Stop recording first' : 'Switch camera'}
+            title={recBusy ? 'Stop recording first' : 'Switch camera'}
             aria-label="Switch camera"
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
               <path d="M21 12a9 9 0 0 0-15.5-6.3L3 8" />
               <path d="M3 3v5h5" />
               <path d="M3 12a9 9 0 0 0 15.5 6.3L21 16" />
@@ -2404,6 +2691,30 @@
       </div>
 
       <div class="top-icons" aria-label="Camera toggles">
+        {#if mode === 'video'}
+          <button
+            class="icon-btn"
+            class:active={audioEnabled && audioRunning}
+            type="button"
+            aria-pressed={audioEnabled}
+            aria-disabled={recBusy}
+            onclick={toggleAudio}
+            title={audioEnabled ? 'Mute microphone' : 'Enable microphone'}
+            aria-label={audioEnabled ? 'Microphone on' : 'Microphone off'}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+              {#if audioEnabled}
+                <rect x="9" y="2" width="6" height="12" rx="3" />
+                <path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M8 22h8" />
+              {:else}
+                <line x1="2" y1="2" x2="22" y2="22" />
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6" />
+                <path d="M5 10v1a7 7 0 0 0 11.9 5M19 10v1a7 7 0 0 1-.82 3.31M12 18v4M8 22h8" />
+              {/if}
+            </svg>
+          </button>
+        {/if}
+
         <button
           class="icon-btn"
           class:flash-active={flashMode === 'white'}
@@ -2414,13 +2725,34 @@
           title="Screen flash: {flashMode} (L)"
           aria-label="Screen flash ({flashMode})"
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
           </svg>
         </button>
 
         <button
           class="icon-btn"
+          class:active={fitFrame}
+          type="button"
+          aria-pressed={fitFrame}
+          onclick={() => (fitFrame = !fitFrame)}
+          title={fitFrame ? 'Switch to Cover fill' : 'Switch to Fit full frame'}
+          aria-label={fitFrame ? 'Framing: Fit' : 'Framing: Cover'}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            {#if fitFrame}
+              <rect x="3" y="6" width="18" height="12" />
+              <line x1="3" y1="3" x2="21" y2="3" />
+              <line x1="3" y1="21" x2="21" y2="21" />
+            {:else}
+              <rect x="3" y="3" width="18" height="18" />
+              <path d="M8 3v5H3M16 3v5h5M8 21v-5H3M16 21v-5h5" />
+            {/if}
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn hide-mobile"
           class:active={gridMode !== 'off'}
           type="button"
           aria-pressed={gridMode !== 'off'}
@@ -2428,14 +2760,14 @@
           title="Grid: {gridMode} (G)"
           aria-label="Grid ({gridMode})"
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <rect x="3" y="3" width="18" height="18" />
             <path d="M9 3v18M15 3v18M3 9h18M3 15h18" />
           </svg>
         </button>
 
         <button
-          class="icon-btn"
+          class="icon-btn hide-mobile"
           class:active={splitCompare}
           type="button"
           aria-pressed={splitCompare}
@@ -2443,38 +2775,23 @@
           title="Compare A/B (\\)"
           aria-label="Compare"
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <rect x="3" y="4" width="18" height="16" />
             <line x1="12" y1="2" x2="12" y2="22" />
           </svg>
         </button>
 
         <button
-          class="icon-btn"
+          class="icon-btn hide-mobile"
           class:active={quality.mirrorPreview}
           type="button"
           aria-pressed={quality.mirrorPreview}
           onclick={() => (quality.mirrorPreview = !quality.mirrorPreview)}
-          title="Mirror (M)"
-          aria-label="Mirror"
+          title="Mirror preview (M)"
+          aria-label="Mirror preview"
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M12 3v18M8 7l-5 5 5 5zM16 7l5 5-5 5z" />
-          </svg>
-        </button>
-
-        <button
-          class="icon-btn hide-mobile"
-          class:active={fitFrame}
-          type="button"
-          aria-pressed={fitFrame}
-          onclick={() => (fitFrame = !fitFrame)}
-          title={fitFrame ? 'Fill viewport' : 'Fit full sensor'}
-          aria-label="Fit or fill"
-        >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-            <rect x="3" y="5" width="18" height="14" />
-            <path d="M7 9h10v6H7z" stroke-dasharray="2 2" />
           </svg>
         </button>
 
@@ -2487,7 +2804,7 @@
           title="Fullscreen (F)"
           aria-label="Fullscreen"
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             {#if fullscreenActive}
               <path d="M9 3v6H3M21 9h-6V3M3 15h6v6M15 21v-6h6" />
             {:else}
@@ -2521,10 +2838,33 @@
       </div>
     {/if}
 
-    <!-- Live Corner Scope (Histogram / Waveform / Parade) -->
-    {#if scopeMode !== 'off' && !stocksOpen && !toolsOpen}
-      <div class="scope-box" aria-label={`Live ${scopeMode} scope`}>
+    <!-- Live Corner Scope (stays visible while Tools is open; tap to cycle!) -->
+    {#if scopeMode !== 'off' && !stocksOpen}
+      <button
+        type="button"
+        class="scope-box"
+        class:tools-raised={toolsOpen}
+        aria-label={`Live ${scopeMode} scope — tap to cycle`}
+        title="Tap to cycle scope"
+        onclick={() => {
+          const order: ScopeMode[] = ['histogram', 'waveform', 'parade']
+          const idx = order.indexOf(scopeMode)
+          scopeMode = order[(idx + 1) % order.length]
+          haptic('tick', hapticsEnabled)
+        }}
+      >
         <canvas bind:this={scopeCanvasEl} width="168" height="94" class="scope-canvas"></canvas>
+      </button>
+    {/if}
+
+    {#if assistMode === 'falsecolor' && !isRecording}
+      <div class="ire-legend" aria-label="False color IRE legend">
+        <span style="background:#5a189a">0</span>
+        <span style="background:#2563eb">20</span>
+        <span style="background:#16a34a">45</span>
+        <span style="background:#ec4899">65</span>
+        <span style="background:#eab308">85</span>
+        <span style="background:#dc2626">100</span>
       </div>
     {/if}
 
@@ -2605,12 +2945,12 @@
         <button
           class="thumb-btn"
           type="button"
-          disabled={!latestCapture}
+          disabled={!latestCapture || recBusy}
           onclick={() => {
-            if (latestCapture) galleryOpen = true
+            if (latestCapture && !recBusy) galleryOpen = true
           }}
-          aria-label="Open captures"
-          title="Captures"
+          aria-label={recBusy ? 'Stop recording to open captures' : 'Open captures'}
+          title={recBusy ? 'Stop recording first' : 'Captures'}
         >
           {#if latestCapture?.type === 'photo'}
             <img src={latestCapture.url} alt="Latest capture" />
@@ -2641,15 +2981,14 @@
           title="Film stocks (S)"
           aria-label="Film stocks"
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-            <rect x="2" y="5" width="20" height="14" />
-            <path d="M7 5v14M17 5v14" />
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2" y="4" width="20" height="16" />
+            <path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5" />
           </svg>
         </button>
       </div>
 
       <div class="b-group center">
-        <span class="shutter-wing" aria-hidden="true"></span>
         <button
           class="shutter-reticle"
           class:video-mode={mode === 'video'}
@@ -2670,26 +3009,33 @@
         >
           <span class="shutter-dot"></span>
         </button>
-        <span class="shutter-wing" aria-hidden="true"></span>
       </div>
 
       <div class="b-group right">
         <button
           class="icon-btn bordered"
-          class:active={mode === 'video'}
+          class:active={mode === 'video' && !isRecording}
+          class:dim-rec={isRecording}
           type="button"
+          disabled={recBusy}
           aria-pressed={mode === 'video'}
-          onclick={() => (mode = mode === 'photo' ? 'video' : 'photo')}
-          title={mode === 'photo' ? 'Switch to video (V)' : 'Switch to photo (V)'}
+          onclick={() => {
+            if (!recBusy) mode = mode === 'photo' ? 'video' : 'photo'
+          }}
+          title={recBusy
+            ? 'Stop recording to switch mode'
+            : mode === 'photo'
+              ? 'Switch to video (V)'
+              : 'Switch to photo (V)'}
           aria-label={mode === 'photo' ? 'Switch to video mode' : 'Switch to photo mode'}
         >
           {#if mode === 'photo'}
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
               <path d="M23 19V7h-4l-2-3H7L5 7H1v12z" />
               <circle cx="12" cy="13" r="4" />
             </svg>
           {:else}
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
               <polygon points="23 7 16 12 23 17 23 7" />
               <rect x="1" y="5" width="15" height="14" />
             </svg>
@@ -2709,7 +3055,7 @@
           title="Tools (I)"
           aria-label="Tools"
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <line x1="4" y1="6" x2="20" y2="6" />
             <line x1="4" y1="12" x2="20" y2="12" />
             <line x1="4" y1="18" x2="20" y2="18" />
@@ -2780,19 +3126,9 @@
         />
       </div>
 
-      <div class="drawer-foot">
-        <button
-          class="flat-btn"
-          type="button"
-          onclick={() => {
-            grade.lutId = null
-            pingBarrel()
-          }}
-        >
-          Raw
-        </button>
+      <div class="drawer-foot single">
         <button class="flat-btn solid" type="button" onclick={() => fileInputEl?.click()}>
-          Import .cube
+          Import .cube LUT
         </button>
         <input bind:this={fileInputEl} type="file" accept=".cube" onchange={handleCubeUpload} hidden />
       </div>
@@ -2874,7 +3210,7 @@
 
           {#if activeLutEntry}
             <RangeSlider
-              label="Intensity"
+              label={GRADE_LABELS.lutIntensity}
               bind:value={grade.lutIntensity}
               min={0}
               max={1.5}
@@ -2884,7 +3220,7 @@
           {/if}
 
           <RangeSlider
-            label="Exposure"
+            label={GRADE_LABELS.exposure}
             bind:value={grade.exposure}
             min={-2}
             max={2}
@@ -2893,43 +3229,7 @@
             formatValue={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} EV`}
           />
           <RangeSlider
-            label="Contrast"
-            bind:value={grade.contrast}
-            min={-0.5}
-            max={0.5}
-            step={0.01}
-            bipolar
-            formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
-          />
-          <RangeSlider
-            label="Shadows"
-            bind:value={grade.shadows}
-            min={-0.25}
-            max={0.25}
-            step={0.005}
-            bipolar
-            formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 200)}`}
-          />
-          <RangeSlider
-            label="Highlights"
-            bind:value={grade.highlights}
-            min={-0.5}
-            max={0.5}
-            step={0.01}
-            bipolar
-            formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
-          />
-          <RangeSlider
-            label="Saturation"
-            bind:value={grade.saturation}
-            min={-1}
-            max={1}
-            step={0.02}
-            bipolar
-            formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
-          />
-          <RangeSlider
-            label="Warmth"
+            label={GRADE_LABELS.temperature}
             bind:value={grade.temperature}
             min={-1}
             max={1}
@@ -2937,54 +3237,11 @@
             bipolar
             formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
           />
-          <RangeSlider
-            label="Tint"
-            bind:value={grade.tint}
-            min={-1}
-            max={1}
-            step={0.02}
-            bipolar
-            formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
-          />
-
-          <div class="section-rule">Texture</div>
-          <RangeSlider label="Grain" bind:value={grade.grain} min={0} max={1} step={0.01} />
-          {#if grade.grain > 0.01}
-            <RangeSlider
-              label="Grain size"
-              bind:value={grade.grainSize}
-              min={0.75}
-              max={3.0}
-              step={0.05}
-              formatValue={(v) => `${v.toFixed(1)}px`}
-            />
-          {/if}
-          <RangeSlider label="Halation" bind:value={grade.halation} min={0} max={1} step={0.01} />
-          <RangeSlider label="Vignette" bind:value={grade.vignette} min={0} max={1} step={0.01} />
-          <RangeSlider
-            label="Gate weave"
-            value={grade.gateWeave ?? 0}
-            min={0}
-            max={1}
-            step={0.02}
-            onChange={(v) => (grade.gateWeave = v)}
-          />
-
-          <div class="ctrl-row">
-            <span>VHS FX</span>
-            <button
-              class="flat-toggle"
-              class:active={grade.vhsEffect}
-              type="button"
-              role="switch"
-              aria-checked={grade.vhsEffect}
-              onclick={() => (grade.vhsEffect = !grade.vhsEffect)}
-              aria-label="VHS FX"
-            ></button>
-          </div>
+          <RangeSlider label={GRADE_LABELS.grain} bind:value={grade.grain} min={0} max={1} step={0.01} />
+          <RangeSlider label={GRADE_LABELS.halation} bind:value={grade.halation} min={0} max={1} step={0.01} />
 
           <div class="section-rule">Watermark</div>
-          <div class="seg-flat" role="group" aria-label="Watermark style">
+          <div class="seg-flat stamp-grid" role="group" aria-label="Watermark style">
             {#each STAMP_OPTIONS as [val, lbl]}
               <button
                 class:active={stampMode === val}
@@ -3014,129 +3271,219 @@
             </div>
           {/if}
 
-          <div class="section-rule">Capture mode</div>
-          <div class="seg-flat" role="group" aria-label="Capture mode">
-            {#each CAPTURE_MODE_OPTIONS as [val, lbl]}
-              <button
-                class:active={captureMode === val}
-                type="button"
-                disabled={val === 'aeb' && !aebSupported}
-                aria-pressed={captureMode === val}
-                title={val === 'aeb' && !aebSupported ? 'Exposure compensation unavailable' : lbl}
-                onclick={() => (captureMode = val)}
-              >
-                {lbl}
-              </button>
-            {/each}
-          </div>
-          {#if captureMode === 'aeb' && !aebSupported}
-            <p class="hint-line">AE N/A — camera lacks hardware exposure bias.</p>
-          {/if}
-          {#if captureMode === 'double'}
+          <button
+            class="fold-head"
+            type="button"
+            aria-expanded={filmAdvOpen}
+            onclick={() => (filmAdvOpen = !filmAdvOpen)}
+          >
+            <span>Advanced</span>
+            <span>{filmAdvOpen ? '−' : '+'}</span>
+          </button>
+
+          {#if filmAdvOpen}
+            <RangeSlider
+              label={GRADE_LABELS.contrast}
+              bind:value={grade.contrast}
+              min={-0.5}
+              max={0.5}
+              step={0.01}
+              bipolar
+              formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
+            />
+            <RangeSlider
+              label={GRADE_LABELS.shadows}
+              bind:value={grade.shadows}
+              min={-0.25}
+              max={0.25}
+              step={0.005}
+              bipolar
+              formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 200)}`}
+            />
+            <RangeSlider
+              label={GRADE_LABELS.highlights}
+              bind:value={grade.highlights}
+              min={-0.5}
+              max={0.5}
+              step={0.01}
+              bipolar
+              formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
+            />
+            <RangeSlider
+              label={GRADE_LABELS.saturation}
+              bind:value={grade.saturation}
+              min={-1}
+              max={1}
+              step={0.02}
+              bipolar
+              formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
+            />
+            <RangeSlider
+              label={GRADE_LABELS.tint}
+              bind:value={grade.tint}
+              min={-1}
+              max={1}
+              step={0.02}
+              bipolar
+              formatValue={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
+            />
+            {#if grade.grain > 0.01}
+              <RangeSlider
+                label={GRADE_LABELS.grainSize}
+                bind:value={grade.grainSize}
+                min={0.75}
+                max={3.0}
+                step={0.05}
+                formatValue={(v) => `${v.toFixed(1)}px`}
+              />
+            {/if}
+            <RangeSlider label={GRADE_LABELS.vignette} bind:value={grade.vignette} min={0} max={1} step={0.01} />
+            <RangeSlider
+              label={GRADE_LABELS.gateWeave}
+              value={grade.gateWeave ?? 0}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => (grade.gateWeave = v)}
+            />
+
             <div class="ctrl-row">
-              <span>Blend</span>
-              <div class="seg-flat" role="group" aria-label="Double exposure blend">
-                {#each DOUBLE_BLEND_OPTIONS as [val, lbl]}
+              <span>{GRADE_LABELS.vhsEffect}</span>
+              <button
+                class="flat-toggle"
+                class:active={grade.vhsEffect}
+                type="button"
+                role="switch"
+                aria-checked={grade.vhsEffect}
+                onclick={() => (grade.vhsEffect = !grade.vhsEffect)}
+                aria-label="VHS FX"
+              ></button>
+            </div>
+
+            <div class="section-rule">Capture mode</div>
+            <div class="seg-flat" role="group" aria-label="Capture mode">
+              {#each CAPTURE_MODE_OPTIONS as [val, lbl]}
+                <button
+                  class:active={captureMode === val}
+                  type="button"
+                  disabled={val === 'aeb' && !aebSupported}
+                  aria-pressed={captureMode === val}
+                  title={val === 'aeb' && !aebSupported ? 'Exposure compensation unavailable' : lbl}
+                  onclick={() => (captureMode = val)}
+                >
+                  {lbl}
+                </button>
+              {/each}
+            </div>
+            {#if captureMode === 'aeb' && !aebSupported}
+              <p class="hint-line">AE N/A — camera lacks hardware exposure bias.</p>
+            {/if}
+            {#if captureMode === 'double'}
+              <div class="ctrl-row">
+                <span>Blend</span>
+                <div class="seg-flat" role="group" aria-label="Double exposure blend">
+                  {#each DOUBLE_BLEND_OPTIONS as [val, lbl]}
+                    <button
+                      class:active={doubleBlend === val}
+                      type="button"
+                      aria-pressed={doubleBlend === val}
+                      onclick={() => (doubleBlend = val)}
+                    >
+                      {lbl}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+              <RangeSlider
+                label="Double mix"
+                bind:value={doubleMix}
+                min={0}
+                max={1}
+                step={0.02}
+                formatValue={(v) => `${Math.round(v * 100)}%`}
+              />
+              {#if doubleActive}
+                <button class="flat-btn" type="button" onclick={clearDoubleExposure}>
+                  Clear 1st exposure
+                </button>
+              {/if}
+            {/if}
+            {#if captureMode === 'nd-drag'}
+              <div class="ctrl-row">
+                <span>Shutter drag</span>
+                <select
+                  class="flat-select"
+                  aria-label="ND drag duration"
+                  bind:value={ndDurationSec}
+                >
+                  {#each ND_DURATIONS as s}
+                    <option value={s}>{s}s</option>
+                  {/each}
+                </select>
+              </div>
+            {/if}
+
+            <div class="section-rule">Film rate</div>
+            <div class="ctrl-row">
+              <span>Cadence</span>
+              <div class="seg-flat" role="group" aria-label="Film rate mode">
+                {#each FILM_RATE_OPTIONS as [val, lbl]}
                   <button
-                    class:active={doubleBlend === val}
+                    class:active={filmRateMode === val}
                     type="button"
-                    aria-pressed={doubleBlend === val}
-                    onclick={() => (doubleBlend = val)}
+                    disabled={recBusy}
+                    aria-pressed={filmRateMode === val}
+                    onclick={() => (filmRateMode = val)}
                   >
                     {lbl}
                   </button>
                 {/each}
               </div>
             </div>
-            <RangeSlider
-              label="Double mix"
-              bind:value={doubleMix}
-              min={0}
-              max={1}
-              step={0.02}
-              formatValue={(v) => `${Math.round(v * 100)}%`}
-            />
-            {#if doubleActive}
-              <button class="flat-btn" type="button" onclick={clearDoubleExposure}>
-                Clear 1st exposure
-              </button>
-            {/if}
-          {/if}
-          {#if captureMode === 'nd-drag'}
-            <div class="ctrl-row">
-              <span>Shutter drag</span>
-              <select
-                class="flat-select"
-                aria-label="ND drag duration"
-                bind:value={ndDurationSec}
-              >
-                {#each ND_DURATIONS as s}
-                  <option value={s}>{s}s</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-
-          <div class="section-rule">Film rate</div>
-          <div class="ctrl-row">
-            <span>Cadence</span>
-            <div class="seg-flat" role="group" aria-label="Film rate mode">
-              {#each FILM_RATE_OPTIONS as [val, lbl]}
-                <button
-                  class:active={filmRateMode === val}
-                  type="button"
-                  disabled={isRecording}
-                  aria-pressed={filmRateMode === val}
-                  onclick={() => (filmRateMode = val)}
+            {#if filmRateMode === 'timelapse'}
+              <div class="ctrl-row">
+                <span>Interval</span>
+                <select
+                  class="flat-select"
+                  aria-label="Timelapse interval"
+                  disabled={recBusy}
+                  bind:value={timelapseIntervalSec}
                 >
-                  {lbl}
-                </button>
-              {/each}
-            </div>
-          </div>
-          {#if filmRateMode === 'timelapse'}
-            <div class="ctrl-row">
-              <span>Interval</span>
-              <select
-                class="flat-select"
-                aria-label="Timelapse interval"
-                disabled={isRecording}
-                bind:value={timelapseIntervalSec}
-              >
-                {#each TIMELAPSE_INTERVALS as sec}
-                  <option value={sec}>{sec}s</option>
-                {/each}
-              </select>
+                  {#each TIMELAPSE_INTERVALS as sec}
+                    <option value={sec}>{sec}s</option>
+                  {/each}
+                </select>
+              </div>
+            {/if}
+
+            <div class="section-rule">Recipe</div>
+            <div class="recipe-row">
+              <button class="flat-btn" type="button" onclick={() => void copyRecipeLink()}>
+                Copy Link
+              </button>
+              <button class="flat-btn" type="button" onclick={handleExportRecipeJson}>
+                Export JSON
+              </button>
+              <button class="flat-btn" type="button" onclick={() => recipeInputEl?.click()}>
+                Import JSON
+              </button>
+              <input
+                bind:this={recipeInputEl}
+                type="file"
+                accept=".json,application/json"
+                onchange={handleImportRecipeJson}
+                hidden
+              />
             </div>
           {/if}
-
-          <div class="section-rule">Recipe</div>
-          <div class="recipe-row">
-            <button class="flat-btn" type="button" onclick={() => void copyRecipeLink()}>
-              Copy Link
-            </button>
-            <button class="flat-btn" type="button" onclick={handleExportRecipeJson}>
-              Export JSON
-            </button>
-            <button class="flat-btn" type="button" onclick={() => recipeInputEl?.click()}>
-              Import JSON
-            </button>
-            <input
-              bind:this={recipeInputEl}
-              type="file"
-              accept=".json,application/json"
-              onchange={handleImportRecipeJson}
-              hidden
-            />
-          </div>
         {:else}
           <div class="ctrl-row">
             <span>Resolution</span>
             <select
               class="flat-select"
               aria-label="Resolution"
-              disabled={isRecording}
-              title={isRecording ? 'Stop recording first' : 'Resolution'}
+              disabled={recBusy || transientCaptureArmed}
+              title={recBusy ? 'Stop recording first' : 'Resolution'}
               value={selectedPresetIndex}
               onchange={(e) => changeResolution(Number((e.target as HTMLSelectElement).value))}
             >
@@ -3147,176 +3494,6 @@
           </div>
 
           <div class="ctrl-row">
-            <span>Aspect guide</span>
-            <select
-              class="flat-select"
-              aria-label="Aspect frame-lines"
-              bind:value={aspectGuide}
-            >
-              {#each ASPECT_OPTIONS as [val, lbl]}
-                <option value={val}>{lbl}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Grid</span>
-            <div class="seg-flat" role="group" aria-label="Grid overlay">
-              {#each GRID_OPTIONS as [val, lbl]}
-                <button
-                  class:active={gridMode === val}
-                  type="button"
-                  aria-pressed={gridMode === val}
-                  onclick={() => (gridMode = val)}
-                >
-                  {lbl}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Horizon level</span>
-            <button
-              class="flat-toggle"
-              class:active={horizonEnabled}
-              type="button"
-              role="switch"
-              aria-checked={horizonEnabled}
-              onclick={() => void toggleHorizon()}
-              aria-label="Horizon level"
-            ></button>
-          </div>
-
-          <div class="section-rule">Monitoring</div>
-          <div class="ctrl-row">
-            <span>Monitor</span>
-            <div class="seg-flat" role="group" aria-label="Cinema monitor assist">
-              {#each ASSIST_OPTIONS as [val, lbl]}
-                <button
-                  class:active={assistMode === val}
-                  type="button"
-                  aria-pressed={assistMode === val}
-                  onclick={() => (assistMode = val)}
-                >
-                  {lbl}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Scope</span>
-            <div class="seg-flat" role="group" aria-label="Live video scope">
-              {#each SCOPE_OPTIONS as [val, lbl]}
-                <button
-                  class:active={scopeMode === val}
-                  type="button"
-                  aria-pressed={scopeMode === val}
-                  onclick={() => (scopeMode = val)}
-                >
-                  {lbl}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="section-rule">Capture</div>
-          <div class="ctrl-row">
-            <span>Flash</span>
-            <div class="seg-flat" role="group" aria-label="Screen flash mode">
-              {#each ['off', 'white', 'warm'] as f}
-                <button
-                  class:active={flashMode === f}
-                  type="button"
-                  aria-pressed={flashMode === f}
-                  onclick={() => (flashMode = f as FlashMode)}
-                >
-                  {f}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Format</span>
-            <div class="seg-flat" role="group" aria-label="Photo format">
-              {#each ['image/jpeg', 'image/png', 'image/webp'] as fmt}
-                <button
-                  class:active={quality.captureFormat === fmt}
-                  type="button"
-                  aria-pressed={quality.captureFormat === fmt}
-                  onclick={() => (quality.captureFormat = fmt as CaptureFormat)}
-                >
-                  {fmt === 'image/jpeg' ? 'JPG' : fmt === 'image/png' ? 'PNG' : 'WEBP'}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Save RAW neg</span>
-            <button
-              class="flat-toggle"
-              class:active={saveNegative}
-              type="button"
-              role="switch"
-              aria-checked={saveNegative}
-              onclick={() => (saveNegative = !saveNegative)}
-              aria-label="Save digital negative"
-            ></button>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Burst stack</span>
-            <div style="display:flex;align-items:center;gap:6px;">
-              {#if quality.burstEnabled}
-                <select
-                  class="flat-select"
-                  aria-label="Burst frames"
-                  bind:value={quality.burstFrames}
-                >
-                  {#each BURST_OPTIONS as f}
-                    <option value={f}>{f}f</option>
-                  {/each}
-                </select>
-              {/if}
-              <button
-                class="flat-toggle"
-                class:active={quality.burstEnabled}
-                type="button"
-                role="switch"
-                aria-checked={quality.burstEnabled}
-                onclick={() => (quality.burstEnabled = !quality.burstEnabled)}
-                aria-label="Burst stack"
-              ></button>
-            </div>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Mirror saved</span>
-            <button
-              class="flat-toggle"
-              class:active={quality.mirrorCapture}
-              type="button"
-              role="switch"
-              aria-checked={quality.mirrorCapture}
-              onclick={() => (quality.mirrorCapture = !quality.mirrorCapture)}
-              aria-label="Mirror saved"
-            ></button>
-          </div>
-
-          <div class="ctrl-row">
-            <span>Video limit</span>
-            <select class="flat-select" aria-label="Video limit" bind:value={maxVideoSeconds}>
-              {#each VIDEO_LIMITS as s}
-                <option value={s}>{s}s</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="section-rule">Audio &amp; haptics</div>
-          <div class="ctrl-row">
             <span>Microphone</span>
             <button
               class="flat-toggle"
@@ -3324,8 +3501,8 @@
               type="button"
               role="switch"
               aria-checked={audioEnabled}
-              aria-disabled={isRecording}
-              title={isRecording ? 'Stop recording first' : 'Microphone'}
+              aria-disabled={recBusy}
+              title={recBusy ? 'Stop recording first' : 'Microphone'}
               onclick={toggleAudio}
               aria-label="Microphone"
             ></button>
@@ -3338,7 +3515,7 @@
                 <button
                   class:active={audioProfile === 'raw'}
                   type="button"
-                  disabled={isRecording}
+                  disabled={recBusy}
                   aria-pressed={audioProfile === 'raw'}
                   onclick={() => void setAudioProfile('raw')}
                 >
@@ -3347,7 +3524,7 @@
                 <button
                   class:active={audioProfile === 'voice'}
                   type="button"
-                  disabled={isRecording}
+                  disabled={recBusy}
                   aria-pressed={audioProfile === 'voice'}
                   onclick={() => void setAudioProfile('voice')}
                 >
@@ -3371,29 +3548,38 @@
           {/if}
 
           <div class="ctrl-row">
-            <span>Shutter SFX</span>
+            <span>Save original</span>
             <button
               class="flat-toggle"
-              class:active={soundEnabled}
+              class:active={saveOriginal}
               type="button"
               role="switch"
-              aria-checked={soundEnabled}
-              onclick={() => (soundEnabled = !soundEnabled)}
-              aria-label="Shutter sound"
+              aria-checked={saveOriginal}
+              onclick={() => (saveOriginal = !saveOriginal)}
+              aria-label="Save 8-bit pre-LUT original for Re-Grade"
             ></button>
           </div>
 
           <div class="ctrl-row">
-            <span>Haptics</span>
-            <button
-              class="flat-toggle"
-              class:active={hapticsEnabled}
-              type="button"
-              role="switch"
-              aria-checked={hapticsEnabled}
-              onclick={() => (hapticsEnabled = !hapticsEnabled)}
-              aria-label="Haptics"
-            ></button>
+            <span>Viewfinder</span>
+            <div class="seg-flat" role="group" aria-label="Viewfinder framing">
+              <button
+                class:active={fitFrame}
+                type="button"
+                aria-pressed={fitFrame}
+                onclick={() => (fitFrame = true)}
+              >
+                Fit
+              </button>
+              <button
+                class:active={!fitFrame}
+                type="button"
+                aria-pressed={!fitFrame}
+                onclick={() => (fitFrame = false)}
+              >
+                Cover
+              </button>
+            </div>
           </div>
 
           {#if folderSaveAvailable}
@@ -3410,154 +3596,368 @@
             </div>
           {/if}
 
-          <div class="section-rule">GPU processing</div>
-          <RangeSlider
-            label="Temporal denoise"
-            bind:value={quality.denoise}
-            min={0}
-            max={1}
-            step={0.01}
-          />
-          <RangeSlider
-            label="CAS sharpness"
-            bind:value={quality.sharpness}
-            min={0}
-            max={1}
-            step={0.01}
-          />
+          <button
+            class="fold-head"
+            type="button"
+            aria-expanded={qualityProOpen}
+            onclick={() => (qualityProOpen = !qualityProOpen)}
+          >
+            <span>Pro &amp; sensor</span>
+            <span>{qualityProOpen ? '−' : '+'}</span>
+          </button>
 
-          {#if uvcCaps.exposureCompensation || uvcCaps.colorTemperature || uvcCaps.focusDistance || uvcCaps.brightness || uvcCaps.contrast || uvcCaps.sharpness || uvcCaps.zoom || uvcCaps.iso}
-            <div class="section-rule">Hardware sensor (UVC)</div>
+          {#if qualityProOpen}
+            <div class="ctrl-row">
+              <span>Auto review</span>
+              <button
+                class="flat-toggle"
+                class:active={autoReview}
+                type="button"
+                role="switch"
+                aria-checked={autoReview}
+                onclick={() => (autoReview = !autoReview)}
+                aria-label="Open full-screen review after capture"
+              ></button>
+            </div>
 
-            {#if uvcCaps.exposureCompensation}
-              <RangeSlider
-                label="Exposure"
-                value={uvcCaps.exposureCompensation.value}
-                min={uvcCaps.exposureCompensation.min}
-                max={uvcCaps.exposureCompensation.max}
-                step={uvcCaps.exposureCompensation.step}
-                tag={uvcCaps.exposureMode
-                  ? uvcCaps.exposureMode.value === 'continuous'
-                    ? 'auto'
-                    : 'man'
-                  : ''}
-                onTagClick={() => cycleModeCap('exposureMode', uvcCaps.exposureMode)}
-                formatValue={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`}
-                onChange={(v) => applyUvc('exposureCompensation', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Aspect guide</span>
+              <select
+                class="flat-select"
+                aria-label="Aspect frame-lines"
+                bind:value={aspectGuide}
+              >
+                {#each ASPECT_OPTIONS as [val, lbl]}
+                  <option value={val}>{lbl}</option>
+                {/each}
+              </select>
+            </div>
 
-            {#if uvcCaps.colorTemperature}
-              <RangeSlider
-                label="White balance"
-                value={uvcCaps.colorTemperature.value}
-                min={uvcCaps.colorTemperature.min}
-                max={uvcCaps.colorTemperature.max}
-                step={uvcCaps.colorTemperature.step}
-                tag={uvcCaps.whiteBalanceMode
-                  ? uvcCaps.whiteBalanceMode.value === 'continuous'
-                    ? 'auto'
-                    : 'man'
-                  : ''}
-                onTagClick={() => cycleModeCap('whiteBalanceMode', uvcCaps.whiteBalanceMode)}
-                formatValue={(v) => `${Math.round(v)}K`}
-                onChange={(v) => applyUvc('colorTemperature', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Grid</span>
+              <div class="seg-flat" role="group" aria-label="Grid overlay">
+                {#each GRID_OPTIONS as [val, lbl]}
+                  <button
+                    class:active={gridMode === val}
+                    type="button"
+                    aria-pressed={gridMode === val}
+                    onclick={() => (gridMode = val)}
+                  >
+                    {lbl}
+                  </button>
+                {/each}
+              </div>
+            </div>
 
-            {#if uvcCaps.focusDistance}
-              <RangeSlider
-                label="Focus"
-                value={uvcCaps.focusDistance.value}
-                min={uvcCaps.focusDistance.min}
-                max={uvcCaps.focusDistance.max}
-                step={uvcCaps.focusDistance.step}
-                tag={uvcCaps.focusMode
-                  ? uvcCaps.focusMode.value === 'continuous'
-                    ? 'auto'
-                    : 'man'
-                  : ''}
-                onTagClick={() => cycleModeCap('focusMode', uvcCaps.focusMode)}
-                formatValue={(v) => v.toFixed(2)}
-                onChange={(v) => applyUvc('focusDistance', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Horizon level</span>
+              <button
+                class="flat-toggle"
+                class:active={horizonEnabled}
+                type="button"
+                role="switch"
+                aria-checked={horizonEnabled}
+                onclick={() => void toggleHorizon()}
+                aria-label="Horizon level"
+              ></button>
+            </div>
 
-            {#if uvcCaps.iso}
-              <RangeSlider
-                label="ISO"
-                value={uvcCaps.iso.value}
-                min={uvcCaps.iso.min}
-                max={uvcCaps.iso.max}
-                step={uvcCaps.iso.step}
-                formatValue={(v) => `${Math.round(v)}`}
-                onChange={(v) => applyUvc('iso', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Monitor</span>
+              <div class="seg-flat" role="group" aria-label="Cinema monitor assist">
+                {#each ASSIST_OPTIONS as [val, lbl]}
+                  <button
+                    class:active={assistMode === val}
+                    type="button"
+                    aria-pressed={assistMode === val}
+                    onclick={() => (assistMode = val)}
+                  >
+                    {lbl}
+                  </button>
+                {/each}
+              </div>
+            </div>
 
-            {#if uvcCaps.brightness}
-              <RangeSlider
-                label="Brightness"
-                value={uvcCaps.brightness.value}
-                min={uvcCaps.brightness.min}
-                max={uvcCaps.brightness.max}
-                step={uvcCaps.brightness.step}
-                formatValue={(v) => `${Math.round(v)}`}
-                onChange={(v) => applyUvc('brightness', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Scope</span>
+              <div class="seg-flat" role="group" aria-label="Live video scope">
+                {#each SCOPE_OPTIONS as [val, lbl]}
+                  <button
+                    class:active={scopeMode === val}
+                    type="button"
+                    aria-pressed={scopeMode === val}
+                    onclick={() => (scopeMode = val)}
+                  >
+                    {lbl}
+                  </button>
+                {/each}
+              </div>
+            </div>
 
-            {#if uvcCaps.contrast}
-              <RangeSlider
-                label="Contrast"
-                value={uvcCaps.contrast.value}
-                min={uvcCaps.contrast.min}
-                max={uvcCaps.contrast.max}
-                step={uvcCaps.contrast.step}
-                formatValue={(v) => `${Math.round(v)}`}
-                onChange={(v) => applyUvc('contrast', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Format</span>
+              <div class="seg-flat" role="group" aria-label="Photo format">
+                {#each ['image/jpeg', 'image/png', 'image/webp'] as fmt}
+                  <button
+                    class:active={quality.captureFormat === fmt}
+                    type="button"
+                    aria-pressed={quality.captureFormat === fmt}
+                    onclick={() => (quality.captureFormat = fmt as CaptureFormat)}
+                  >
+                    {fmt === 'image/jpeg' ? 'JPG' : fmt === 'image/png' ? 'PNG' : 'WEBP'}
+                  </button>
+                {/each}
+              </div>
+            </div>
 
-            {#if uvcCaps.sharpness}
-              <RangeSlider
-                label="Sharpness"
-                value={uvcCaps.sharpness.value}
-                min={uvcCaps.sharpness.min}
-                max={uvcCaps.sharpness.max}
-                step={uvcCaps.sharpness.step}
-                formatValue={(v) => `${Math.round(v)}`}
-                onChange={(v) => applyUvc('sharpness', v)}
-              />
-            {/if}
+            <div class="ctrl-row">
+              <span>Burst stack</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                {#if quality.burstEnabled}
+                  <select
+                    class="flat-select"
+                    aria-label="Burst frames"
+                    bind:value={quality.burstFrames}
+                  >
+                    {#each BURST_OPTIONS as f}
+                      <option value={f}>{f}f</option>
+                    {/each}
+                  </select>
+                {/if}
+                <button
+                  class="flat-toggle"
+                  class:active={quality.burstEnabled}
+                  type="button"
+                  role="switch"
+                  aria-checked={quality.burstEnabled}
+                  onclick={() => (quality.burstEnabled = !quality.burstEnabled)}
+                  aria-label="Burst stack"
+                ></button>
+              </div>
+            </div>
 
-            {#if uvcCaps.zoom}
-              <RangeSlider
-                label="Zoom"
-                value={uvcCaps.zoom.value}
-                min={uvcCaps.zoom.min}
-                max={uvcCaps.zoom.max}
-                step={uvcCaps.zoom.step}
-                formatValue={(v) => `${v.toFixed(1)}x`}
-                onChange={(v) => applyUvc('zoom', v)}
-              />
+            <div class="ctrl-row">
+              <span>Mirror preview</span>
+              <button
+                class="flat-toggle"
+                class:active={quality.mirrorPreview}
+                type="button"
+                role="switch"
+                aria-checked={quality.mirrorPreview}
+                onclick={() => (quality.mirrorPreview = !quality.mirrorPreview)}
+                aria-label="Mirror preview"
+              ></button>
+            </div>
+
+            <div class="ctrl-row">
+              <span>Mirror saved</span>
+              <button
+                class="flat-toggle"
+                class:active={quality.mirrorCapture}
+                type="button"
+                role="switch"
+                aria-checked={quality.mirrorCapture}
+                onclick={() => (quality.mirrorCapture = !quality.mirrorCapture)}
+                aria-label="Mirror saved"
+              ></button>
+            </div>
+
+            <div class="ctrl-row">
+              <span>Video limit</span>
+              <select class="flat-select" aria-label="Video limit" bind:value={maxVideoSeconds}>
+                {#each VIDEO_LIMITS as s}
+                  <option value={s}>{s}s</option>
+                {/each}
+              </select>
+            </div>
+
+            <div class="ctrl-row">
+              <span>HUD telemetry</span>
+              <button
+                class="flat-toggle"
+                class:active={showTelemetry}
+                type="button"
+                role="switch"
+                aria-checked={showTelemetry}
+                onclick={() => (showTelemetry = !showTelemetry)}
+                aria-label="Show codec and FPS telemetry"
+              ></button>
+            </div>
+
+            <div class="ctrl-row">
+              <span>Shutter SFX</span>
+              <button
+                class="flat-toggle"
+                class:active={soundEnabled}
+                type="button"
+                role="switch"
+                aria-checked={soundEnabled}
+                onclick={() => (soundEnabled = !soundEnabled)}
+                aria-label="Shutter sound"
+              ></button>
+            </div>
+
+            <div class="ctrl-row">
+              <span>Haptics</span>
+              <button
+                class="flat-toggle"
+                class:active={hapticsEnabled}
+                type="button"
+                role="switch"
+                aria-checked={hapticsEnabled}
+                onclick={() => (hapticsEnabled = !hapticsEnabled)}
+                aria-label="Haptics"
+              ></button>
+            </div>
+
+            <div class="section-rule">GPU processing</div>
+            <RangeSlider
+              label="Temporal denoise"
+              bind:value={quality.denoise}
+              min={0}
+              max={1}
+              step={0.01}
+            />
+            <RangeSlider
+              label="CAS sharpness"
+              bind:value={quality.sharpness}
+              min={0}
+              max={1}
+              step={0.01}
+            />
+
+            {#if uvcCaps.exposureCompensation || uvcCaps.colorTemperature || uvcCaps.focusDistance || uvcCaps.brightness || uvcCaps.contrast || uvcCaps.sharpness || uvcCaps.zoom || uvcCaps.iso}
+              <div class="section-rule">Hardware sensor (UVC)</div>
+
+              {#if uvcCaps.exposureCompensation}
+                <RangeSlider
+                  label="Exposure"
+                  value={uvcCaps.exposureCompensation.value}
+                  min={uvcCaps.exposureCompensation.min}
+                  max={uvcCaps.exposureCompensation.max}
+                  step={uvcCaps.exposureCompensation.step}
+                  tag={uvcCaps.exposureMode
+                    ? uvcCaps.exposureMode.value === 'continuous'
+                      ? 'auto'
+                      : 'man'
+                    : ''}
+                  onTagClick={() => cycleModeCap('exposureMode', uvcCaps.exposureMode)}
+                  formatValue={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`}
+                  onChange={(v) => applyUvc('exposureCompensation', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.colorTemperature}
+                <RangeSlider
+                  label="White balance"
+                  value={uvcCaps.colorTemperature.value}
+                  min={uvcCaps.colorTemperature.min}
+                  max={uvcCaps.colorTemperature.max}
+                  step={uvcCaps.colorTemperature.step}
+                  tag={uvcCaps.whiteBalanceMode
+                    ? uvcCaps.whiteBalanceMode.value === 'continuous'
+                      ? 'auto'
+                      : 'man'
+                    : ''}
+                  onTagClick={() => cycleModeCap('whiteBalanceMode', uvcCaps.whiteBalanceMode)}
+                  formatValue={(v) => `${Math.round(v)}K`}
+                  onChange={(v) => applyUvc('colorTemperature', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.focusDistance}
+                <RangeSlider
+                  label="Focus"
+                  value={uvcCaps.focusDistance.value}
+                  min={uvcCaps.focusDistance.min}
+                  max={uvcCaps.focusDistance.max}
+                  step={uvcCaps.focusDistance.step}
+                  tag={uvcCaps.focusMode
+                    ? uvcCaps.focusMode.value === 'continuous'
+                      ? 'auto'
+                      : 'man'
+                    : ''}
+                  onTagClick={() => cycleModeCap('focusMode', uvcCaps.focusMode)}
+                  formatValue={(v) => v.toFixed(2)}
+                  onChange={(v) => applyUvc('focusDistance', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.iso}
+                <RangeSlider
+                  label="ISO"
+                  value={uvcCaps.iso.value}
+                  min={uvcCaps.iso.min}
+                  max={uvcCaps.iso.max}
+                  step={uvcCaps.iso.step}
+                  formatValue={(v) => `${Math.round(v)}`}
+                  onChange={(v) => applyUvc('iso', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.brightness}
+                <RangeSlider
+                  label="Brightness"
+                  value={uvcCaps.brightness.value}
+                  min={uvcCaps.brightness.min}
+                  max={uvcCaps.brightness.max}
+                  step={uvcCaps.brightness.step}
+                  formatValue={(v) => `${Math.round(v)}`}
+                  onChange={(v) => applyUvc('brightness', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.contrast}
+                <RangeSlider
+                  label="Contrast"
+                  value={uvcCaps.contrast.value}
+                  min={uvcCaps.contrast.min}
+                  max={uvcCaps.contrast.max}
+                  step={uvcCaps.contrast.step}
+                  formatValue={(v) => `${Math.round(v)}`}
+                  onChange={(v) => applyUvc('contrast', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.sharpness}
+                <RangeSlider
+                  label="Sharpness"
+                  value={uvcCaps.sharpness.value}
+                  min={uvcCaps.sharpness.min}
+                  max={uvcCaps.sharpness.max}
+                  step={uvcCaps.sharpness.step}
+                  formatValue={(v) => `${Math.round(v)}`}
+                  onChange={(v) => applyUvc('sharpness', v)}
+                />
+              {/if}
+
+              {#if uvcCaps.zoom}
+                <RangeSlider
+                  label="Zoom"
+                  value={uvcCaps.zoom.value}
+                  min={uvcCaps.zoom.min}
+                  max={uvcCaps.zoom.max}
+                  step={uvcCaps.zoom.step}
+                  formatValue={(v) => `${v.toFixed(1)}x`}
+                  onChange={(v) => applyUvc('zoom', v)}
+                />
+              {/if}
+
+              <button class="flat-btn" type="button" onclick={autoAllUvc}>
+                Reset sensor to auto
+              </button>
             {/if}
           {/if}
         {/if}
       </div>
 
-      <div class="drawer-foot">
+      <div class="drawer-foot" class:single={toolsTab === 'quality'}>
         {#if toolsTab === 'film'}
           <button class="flat-btn" type="button" onclick={resetGrade}>Reset</button>
-          <button class="flat-btn solid" type="button" onclick={() => (toolsOpen = false)}>
-            Done
-          </button>
-        {:else}
-          <button class="flat-btn" type="button" onclick={autoAllUvc}>Auto sensor</button>
-          <button class="flat-btn solid" type="button" onclick={() => (toolsOpen = false)}>
-            Done
-          </button>
         {/if}
+        <button class="flat-btn solid" type="button" onclick={() => (toolsOpen = false)}>
+          Done
+        </button>
       </div>
     </aside>
   {:else}
@@ -3614,7 +4014,7 @@
           class="flat-btn"
           style="padding:0 18px;"
           type="button"
-          onclick={() => (reviewOpen = false)}
+          onclick={() => void retakeReviewItem()}
         >
           Retake
         </button>
@@ -3644,6 +4044,9 @@
     open={galleryOpen}
     onClose={() => (galleryOpen = false)}
     luts={allLuts}
+    disabled={recBusy}
+    isRecording={isRecording}
+    onPreviewRegrade={handlePreviewRegrade}
     onRegrade={handleRegrade}
   />
 

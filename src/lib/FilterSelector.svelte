@@ -46,12 +46,12 @@
       >
         <div class="stock-img">
           {#if thumbUrls['__raw__']}
-            <img src={thumbUrls['__raw__']} alt="Raw" decoding="async" draggable="false" />
+            <img src={thumbUrls['__raw__']} alt="Original (Raw)" decoding="async" draggable="false" />
           {:else}
             <span class="stock-ph">raw</span>
           {/if}
         </div>
-        <span class="stock-name">Raw</span>
+          <span class="stock-name">Original · Raw</span>
       </button>
     </div>
 
@@ -130,6 +130,8 @@
     min-width: 0;
   }
 
+  .stock-cell:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+
   .stock-cell:hover .stock-img {
     border-color: var(--ink-2);
   }
@@ -165,8 +167,8 @@
   }
 
   .stock-img img.ungraded {
-    opacity: 0.36;
-    filter: grayscale(0.5);
+    opacity: 1;
+    filter: none;
   }
 
   .stock-ph {

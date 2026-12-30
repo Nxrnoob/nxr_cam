@@ -1,3 +1,5 @@
+import type { StorageResult } from './types'
+
 export interface StoredGalleryRecord {
   id: string
   kind: 'photo' | 'video'
@@ -12,6 +14,9 @@ export interface StoredGalleryRecord {
   lutName?: string
   lutId?: string | null
   ev?: number
+  captureEv?: number
+  isComposite?: boolean
+  camera?: string
   stamp?: string
   burstFrames?: number
   gradeSnapshot?: Record<string, unknown>
@@ -52,7 +57,15 @@ function openDatabase(): Promise<IDBDatabase | null> {
   if (!hasIndexedDb()) return Promise.resolve(null)
   if (dbPromise) return dbPromise
 
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+  let blocked = false
+  let settled = false
+  let failedSynchronously = false
+  const pending = new Promise<IDBDatabase | null>((resolve) => {
+    const fail = () => {
+      if (!settled) { settled = true; resolve(null) }
+      if (!dbPromise) failedSynchronously = true
+      dbPromise = null
+    }
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION)
 
@@ -69,6 +82,7 @@ function openDatabase(): Promise<IDBDatabase | null> {
 
       req.onsuccess = () => {
         const db = req.result
+        if (blocked || settled) { db.close(); return }
         db.onversionchange = () => {
           db.close()
           dbPromise = null
@@ -76,22 +90,26 @@ function openDatabase(): Promise<IDBDatabase | null> {
         db.onclose = () => {
           dbPromise = null
         }
+        settled = true
         resolve(db)
       }
 
       req.onerror = () => {
-        resolve(null)
+        fail()
       }
 
       req.onblocked = () => {
-        resolve(null)
+        blocked = true
+        fail()
       }
     } catch {
-      resolve(null)
+      fail()
     }
   })
 
-  return dbPromise
+  dbPromise = pending
+  if (failedSynchronously) dbPromise = null
+  return pending
 }
 
 function runTransaction<T>(
@@ -137,9 +155,13 @@ function runTransaction<T>(
   })
 }
 
-export async function saveGalleryRecord(record: StoredGalleryRecord): Promise<boolean> {
+function storageResult(res: { ok: boolean }): StorageResult {
+  return res.ok ? { ok: true } : { ok: false, reason: 'Browser storage is unavailable or the write failed.' }
+}
+
+export async function saveGalleryRecord(record: StoredGalleryRecord): Promise<StorageResult> {
   const res = await runTransaction(GALLERY_STORE, 'readwrite', (store) => store.put(record))
-  return res.ok
+  return storageResult(res)
 }
 
 export async function loadGalleryRecords(): Promise<StoredGalleryRecord[]> {
@@ -150,17 +172,17 @@ export async function loadGalleryRecords(): Promise<StoredGalleryRecord[]> {
   return res.value.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
 }
 
-export async function deleteGalleryRecord(id: string): Promise<boolean> {
+export async function deleteGalleryRecord(id: string): Promise<StorageResult> {
   const res = await runTransaction(GALLERY_STORE, 'readwrite', (store) => store.delete(id))
-  return res.ok
+  return storageResult(res)
 }
 
-export async function clearGalleryRecords(): Promise<boolean> {
+export async function clearGalleryRecords(): Promise<StorageResult> {
   const res = await runTransaction(GALLERY_STORE, 'readwrite', (store) => store.clear())
-  return res.ok
+  return storageResult(res)
 }
 
-export async function saveCustomLut(lut: StoredCustomLut): Promise<boolean> {
+export async function saveCustomLut(lut: StoredCustomLut): Promise<StorageResult> {
   // Store a clean copy so detached/mutated buffers never corrupt IndexedDB.
   const copy: StoredCustomLut = {
     id: lut.id,
@@ -171,7 +193,7 @@ export async function saveCustomLut(lut: StoredCustomLut): Promise<boolean> {
     createdAt: lut.createdAt ?? Date.now(),
   }
   const res = await runTransaction(LUTS_STORE, 'readwrite', (store) => store.put(copy))
-  return res.ok
+  return storageResult(res)
 }
 
 export async function loadCustomLuts(): Promise<StoredCustomLut[]> {
@@ -188,9 +210,9 @@ export async function loadCustomLuts(): Promise<StoredCustomLut[]> {
     }))
 }
 
-export async function deleteCustomLut(id: string): Promise<boolean> {
+export async function deleteCustomLut(id: string): Promise<StorageResult> {
   const res = await runTransaction(LUTS_STORE, 'readwrite', (store) => store.delete(id))
-  return res.ok
+  return storageResult(res)
 }
 
 export async function estimateStorageUsage(): Promise<StorageUsageEstimate> {
@@ -210,4 +232,12 @@ export async function estimateStorageUsage(): Promise<StorageUsageEstimate> {
     // Degrade gracefully when storage estimation is unavailable.
   }
   return { usage: 0, quota: 0, percent: 0, supported: false }
+}
+export async function requestPersistentStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator === 'undefined') return false
+    return (await navigator.storage?.persist?.()) ?? false
+  } catch {
+    return false
+  }
 }

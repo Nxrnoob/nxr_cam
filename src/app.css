@@ -23,6 +23,7 @@
   --signal-ink: #ffffff;
   --signal-border: #e53935;
   --signal-text: #ef5350;
+  --amber: #e08e36;
   --flash-white: #f7f7f5;
   --flash-warm: #fff1d6;
   --font-display: 'Barlow Condensed', ui-sans-serif, system-ui, sans-serif;
@@ -78,7 +79,7 @@ select {
 
 :focus-visible {
   outline: 1px solid var(--ink);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 /* ---- Full-Bleed Viewfinder ---- */
@@ -107,6 +108,12 @@ select {
   opacity: 0;
   pointer-events: none;
 }
+.camera-shell.no-webgl video {
+  opacity: 1;
+}
+.camera-shell.no-webgl .filter-canvas {
+  opacity: 0;
+}
 
 .filter-canvas {
   position: absolute;
@@ -114,26 +121,28 @@ select {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  transition: height var(--dur-short) var(--ease-out);
 }
 
 .filter-canvas.fit {
   object-fit: contain;
 }
 
-/* Subtle etched viewfinder corner brackets */
+/* Subtle etched viewfinder corner brackets — inset inside optics with dark outer halo */
 .bracket {
   position: absolute;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   border-color: var(--ink-line-bright);
   border-style: solid;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.85));
   pointer-events: none;
   z-index: 4;
 }
-.bracket.tl { top: max(16px, env(safe-area-inset-top)); left: max(16px, env(safe-area-inset-left)); border-width: 1px 0 0 1px; }
-.bracket.tr { top: max(16px, env(safe-area-inset-top)); right: max(16px, env(safe-area-inset-right)); border-width: 1px 1px 0 0; }
-.bracket.bl { bottom: max(16px, env(safe-area-inset-bottom)); left: max(16px, env(safe-area-inset-left)); border-width: 0 0 1px 1px; }
-.bracket.br { bottom: max(16px, env(safe-area-inset-bottom)); right: max(16px, env(safe-area-inset-right)); border-width: 0 1px 1px 0; }
+.bracket.tl { top: max(68px, calc(env(safe-area-inset-top) + 58px)); left: max(20px, calc(env(safe-area-inset-left) + 16px)); border-width: 1px 0 0 1px; }
+.bracket.tr { top: max(68px, calc(env(safe-area-inset-top) + 58px)); right: max(20px, calc(env(safe-area-inset-right) + 16px)); border-width: 1px 1px 0 0; }
+.bracket.bl { bottom: max(98px, calc(env(safe-area-inset-bottom) + 92px)); left: max(20px, calc(env(safe-area-inset-left) + 16px)); border-width: 0 0 1px 1px; }
+.bracket.br { bottom: max(98px, calc(env(safe-area-inset-bottom) + 92px)); right: max(20px, calc(env(safe-area-inset-right) + 16px)); border-width: 0 1px 1px 0; }
 
 /* Optional framing grids */
 .grid-overlay {
@@ -245,7 +254,7 @@ select {
 }
 .horizon-bar.level {
   height: 2px;
-  background: #e08e36;
+  background: var(--amber);
 }
 .horizon-tick {
   position: absolute;
@@ -392,7 +401,7 @@ select {
   top: 0;
   bottom: 0;
   width: 1px;
-  background: #e08e36;
+  background: var(--amber);
 }
 .vu-clip {
   width: 6px;
@@ -443,24 +452,48 @@ select {
 }
 .nd-fill {
   height: 100%;
-  background: #e08e36;
+  background: var(--amber);
 }
 
-/* Live Corner Scope (Histogram / Waveform / Parade) */
+/* Live Corner Scope (Histogram / Waveform / Parade) — interactive tap-to-cycle & visible during Tools */
 .scope-box {
   position: absolute;
   left: max(24px, env(safe-area-inset-left));
   bottom: max(96px, calc(env(safe-area-inset-bottom) + 86px));
-  z-index: 11;
+  z-index: 14;
+  padding: 0;
   border: 1px solid var(--rule-strong);
   background: var(--surface-scrim);
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: pointer;
   line-height: 0;
+  transition: bottom var(--dur-short) var(--ease-out);
+}
+.scope-box:hover {
+  border-color: var(--ink);
 }
 .scope-canvas {
   display: block;
   width: 168px;
   height: 94px;
+}
+
+.ire-legend {
+  position: absolute;
+  left: max(24px, env(safe-area-inset-left));
+  bottom: max(200px, calc(env(safe-area-inset-bottom) + 190px));
+  z-index: 13;
+  display: flex;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-scrim);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: #fff;
+  pointer-events: none;
+}
+.ire-legend span {
+  padding: 2px 5px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
 }
 
 .top-icons {
@@ -524,6 +557,11 @@ select {
   background: var(--ink);
   color: var(--ground);
   border-color: var(--ink);
+}
+.icon-btn.bordered.dim-rec,
+.icon-btn.bordered:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 /* ---- Right Edge: Scroll-Wheel Lens Barrel Dial (Desktop) ---- */
@@ -660,9 +698,10 @@ select {
 }
 
 .shutter-reticle {
-  width: 64px;
-  height: 64px;
-  border: 1.5px solid var(--ink);
+  width: 66px;
+  height: 66px;
+  border: 2px solid var(--ink);
+  border-radius: 999px;
   background: var(--surface-scrim);
   display: flex;
   align-items: center;
@@ -684,20 +723,27 @@ select {
   cursor: not-allowed;
 }
 .shutter-dot {
-  width: 12px;
-  height: 12px;
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
   background: var(--ink);
-  transition: transform var(--dur-micro) var(--ease-out), background var(--dur-micro) var(--ease-out);
+  transition: width var(--dur-micro) var(--ease-out), height var(--dur-micro) var(--ease-out), border-radius var(--dur-micro) var(--ease-out), background var(--dur-micro) var(--ease-out);
+}
+.shutter-reticle.video-mode {
+  border-color: var(--signal-border);
 }
 .shutter-reticle.video-mode .shutter-dot {
+  width: 24px;
+  height: 24px;
   background: var(--signal-border);
 }
 .shutter-reticle.recording {
   border-color: var(--signal-border);
 }
 .shutter-reticle.recording .shutter-dot {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
+  border-radius: 0;
   background: var(--signal-border);
 }
 
@@ -905,6 +951,28 @@ select {
   gap: 8px;
   flex-shrink: 0;
 }
+.drawer-foot.single {
+  grid-template-columns: 1fr;
+}
+
+.fold-head {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 0;
+  border: none;
+  border-top: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+.fold-head:hover {
+  color: var(--ink);
+}
 
 .flat-btn {
   height: 36px;
@@ -1031,6 +1099,10 @@ select {
   flex-wrap: wrap;
   border: 1px solid var(--rule-strong);
 }
+.seg-flat.stamp-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+}
 .seg-flat button {
   padding: 4px 8px;
   border: none;
@@ -1065,7 +1137,7 @@ select {
   padding-top: 8px;
   border-top: 1px solid var(--rule);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
 }
 
@@ -1131,21 +1203,21 @@ select {
 
 /* ---- Transient Toast ---- */
 .toast {
-  position: absolute;
-  top: max(76px, calc(env(safe-area-inset-top) + 64px));
+  position: fixed;
+  top: max(70px, calc(env(safe-area-inset-top) + 58px));
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100vw - 24px);
-  padding: 5px 12px;
+  padding: 6px 14px;
   background: rgba(8, 8, 9, 0.96);
   border: 1px solid var(--rule-strong);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  z-index: 25;
+  z-index: 50;
   pointer-events: none;
 }
 
@@ -1280,13 +1352,28 @@ select {
 /* ---- Mobile Ergonomics: Half-Height Bottom Sheets & 44px Thumb Targets ---- */
 @media (max-width: 640px) {
   .top-zone {
-    top: max(12px, env(safe-area-inset-top));
-    left: max(12px, env(safe-area-inset-left));
-    right: max(12px, env(safe-area-inset-right));
+    top: max(10px, env(safe-area-inset-top));
+    left: max(10px, env(safe-area-inset-left));
+    right: max(10px, env(safe-area-inset-right));
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+  .hud-readout {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 48px;
+    overflow: hidden;
     gap: 6px;
   }
-  .hud-stock { max-width: 96px; }
+  .hud-stock {
+    max-width: 110px;
+    font-size: 12px;
+  }
   .hud-fps { display: none; }
+  .top-icons {
+    flex-shrink: 0;
+    height: 48px;
+  }
   .hide-mobile {
     display: none;
   }
@@ -1297,10 +1384,10 @@ select {
     width: 14px;
     height: 14px;
   }
-  .bracket.tl { top: max(8px, env(safe-area-inset-top)); left: max(8px, env(safe-area-inset-left)); }
-  .bracket.tr { top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); }
-  .bracket.bl { bottom: max(8px, env(safe-area-inset-bottom)); left: max(8px, env(safe-area-inset-left)); }
-  .bracket.br { bottom: max(8px, env(safe-area-inset-bottom)); right: max(8px, env(safe-area-inset-right)); }
+  .bracket.tl { top: max(66px, calc(env(safe-area-inset-top) + 58px)); left: max(12px, env(safe-area-inset-left)); }
+  .bracket.tr { top: max(66px, calc(env(safe-area-inset-top) + 58px)); right: max(12px, env(safe-area-inset-right)); }
+  .bracket.bl { bottom: max(104px, calc(env(safe-area-inset-bottom) + 96px)); left: max(12px, env(safe-area-inset-left)); }
+  .bracket.br { bottom: max(104px, calc(env(safe-area-inset-bottom) + 96px)); right: max(12px, env(safe-area-inset-right)); }
 
   .bottom-zone {
     left: max(12px, env(safe-area-inset-left));
@@ -1309,23 +1396,38 @@ select {
   }
   .shutter-wing { display: none; }
   .shutter-reticle {
-    width: 68px;
-    height: 68px;
+    width: 70px;
+    height: 70px;
+  }
+  .shutter-dot {
+    width: 52px;
+    height: 52px;
   }
 
   .zoom-strip {
-    bottom: max(96px, calc(env(safe-area-inset-bottom) + 96px));
+    bottom: max(98px, calc(env(safe-area-inset-bottom) + 96px));
   }
   .scope-box {
     left: max(12px, env(safe-area-inset-left));
     bottom: max(150px, calc(env(safe-area-inset-bottom) + 148px));
+  }
+  .scope-box.tools-raised {
+    bottom: min(calc(52dvh + 10px), 450px);
   }
   .scope-canvas {
     width: 136px;
     height: 76px;
   }
 
-  /* Bottom sheets keep top ~50% of screen live so you see your face while tweaking! */
+  /* Reframe viewfinder into unobstructed top half when bottom sheets open */
+  .app.tools-open .filter-canvas {
+    height: calc(100dvh - min(52dvh, 440px));
+  }
+  .app.stocks-open .filter-canvas {
+    height: calc(100dvh - min(40dvh, 340px));
+  }
+
+  /* Bottom sheets keep top ~50% of screen live so you see your subject while tweaking! */
   .drawer,
   .drawer.stocks {
     top: auto;
@@ -1358,28 +1460,17 @@ select {
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+    padding-right: 28px;
   }
   .drawer-cats::-webkit-scrollbar { display: none; }
   .cat-btn { flex-shrink: 0; }
 }
 
 @media (max-width: 480px) {
-  .top-zone {
-    flex-wrap: wrap;
-    align-items: flex-start;
-  }
-  .hud-readout {
-    max-width: 100%;
-  }
   .hud-stock {
-    max-width: 140px;
-  }
-  .top-icons {
-    margin-left: auto;
-  }
-  .toast,
-  .mode-pill {
-    top: max(124px, calc(env(safe-area-inset-top) + 116px));
+    max-width: 84px;
   }
 }
 
@@ -1400,6 +1491,28 @@ select {
     left: max(12px, calc(env(safe-area-inset-left) + 8px));
     right: max(12px, calc(env(safe-area-inset-right) + 8px));
     bottom: max(10px, env(safe-area-inset-bottom));
+    transition: left var(--dur-short) var(--ease-out), right var(--dur-short) var(--ease-out);
+  }
+  .app.tools-open .bottom-zone {
+    right: calc(min(360px, 50vw) + 12px);
+  }
+  .app.stocks-open .bottom-zone {
+    left: calc(min(360px, 50vw) + 12px);
+  }
+  .app.tools-open .top-zone {
+    right: calc(min(360px, 50vw) + 12px);
+  }
+  .app.stocks-open .top-zone {
+    left: calc(min(360px, 50vw) + 12px);
+  }
+  .app.tools-open .filter-canvas {
+    width: calc(100% - min(360px, 50vw));
+    height: 100%;
+  }
+  .app.stocks-open .filter-canvas {
+    left: min(360px, 50vw);
+    width: calc(100% - min(360px, 50vw));
+    height: 100%;
   }
   .shutter-reticle {
     width: 60px;

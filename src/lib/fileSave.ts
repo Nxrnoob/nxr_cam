@@ -11,11 +11,13 @@
  */
 
 export type SaveOutcome = 'folder' | 'download' | 'error'
-export type ShareOutcome = 'shared' | 'canceled' | 'unsupported'
+export type ShareOutcome = 'shared' | 'canceled' | 'unsupported' | 'failed'
+export type ActiveFolderSaveResult = { ok: true; folderName: string } | { ok: false; reason: string }
 
 interface FileSystemWritableFileStreamLike {
   write(data: Blob): Promise<void>
   close(): Promise<void>
+  abort?(): Promise<void>
 }
 
 interface FileSystemFileHandleLike {
@@ -103,6 +105,7 @@ export async function saveBlobToDisk(
       : new Blob([blob], { type: cleanMime })
 
   if (activeDirHandle) {
+    let writable: FileSystemWritableFileStreamLike | null = null
     try {
       let granted = true
       if (typeof activeDirHandle.queryPermission === 'function') {
@@ -115,14 +118,15 @@ export async function saveBlobToDisk(
       }
       if (granted) {
         const fileHandle = await activeDirHandle.getFileHandle(filename, { create: true })
-        const writable = await fileHandle.createWritable()
+        writable = await fileHandle.createWritable()
         await writable.write(outBlob)
         await writable.close()
         return 'folder'
       }
-    } catch {
-      // Fall back cleanly to standard browser download if permission revoked or handle stale
-      activeDirHandle = null
+    } catch (error) {
+      try { await writable?.abort?.() } catch { /* Best effort cleanup. */ }
+      const name = error instanceof DOMException ? error.name : ''
+      if (name === 'NotAllowedError' || name === 'NotFoundError' || name === 'InvalidStateError') activeDirHandle = null
     }
   }
 
@@ -143,15 +147,36 @@ export async function shareMediaFile(
     return 'unsupported'
   }
   const cleanMime = normalizeMediaMime(mime || blob.type)
-  const file = new File([blob], filename, { type: cleanMime })
-  if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
-    return 'unsupported'
-  }
   try {
+    const file = new File([blob], filename, { type: cleanMime })
+    if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) return 'unsupported'
     await navigator.share({ files: [file], title: filename })
     return 'shared'
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return 'canceled'
-    return 'canceled'
+    return 'failed'
+  }
+}
+
+export async function saveBlobToActiveFolder(blob: Blob, filename: string): Promise<ActiveFolderSaveResult> {
+  const handle = activeDirHandle
+  if (!handle) return { ok: false, reason: 'No save folder selected.' }
+  let writable: FileSystemWritableFileStreamLike | null = null
+  try {
+    if (handle.queryPermission) {
+      let permission = await handle.queryPermission({ mode: 'readwrite' })
+      if (permission !== 'granted' && handle.requestPermission) permission = await handle.requestPermission({ mode: 'readwrite' })
+      if (permission !== 'granted') return { ok: false, reason: 'Folder write permission was not granted.' }
+    }
+    const file = await handle.getFileHandle(filename, { create: true })
+    writable = await file.createWritable()
+    await writable.write(blob)
+    await writable.close()
+    return { ok: true, folderName: handle.name }
+  } catch (error) {
+    try { await writable?.abort?.() } catch { /* Best effort cleanup. */ }
+    const name = error instanceof DOMException ? error.name : ''
+    if (name === 'NotAllowedError' || name === 'NotFoundError' || name === 'InvalidStateError') activeDirHandle = null
+    return { ok: false, reason: error instanceof Error ? error.message : 'Folder write failed.' }
   }
 }

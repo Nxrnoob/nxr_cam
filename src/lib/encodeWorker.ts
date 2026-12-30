@@ -22,6 +22,8 @@ export interface WorkerInitMessage {
   width: number
   height: number
   fps: number
+  /** True when every PTS sits on the `fps` grid (film cadence / timelapse), so the muxer may snap */
+  constantFrameRate: boolean
   bitrate: number
   maxQueueSize: number
   keyFrameIntervalFrames: number
@@ -38,6 +40,8 @@ export interface WorkerFrameMessage {
   timestampUs: number
   durationUs?: number
   forceKeyFrame?: boolean
+  /** Sent with the first frame: wall-clock ms (timeOrigin + now) of PTS 0, shared with audio */
+  startEpochMs?: number
 }
 
 export interface WorkerStopMessage {
@@ -61,6 +65,7 @@ export interface WorkerReadyMessage {
   hasAudio: boolean
 }
 
+/** Posted once per processed or dropped frame, so the main thread knows the true queue depth. */
 export interface WorkerStatsMessage {
   type: 'stats'
   encodedFrames: number
@@ -69,6 +74,10 @@ export interface WorkerStatsMessage {
   processedFrames: number
   avgEncodeMs: number
   hasAudio: boolean
+  /** Audio blocks lost to encoder stalls (their time is filled with silence) */
+  audioDroppedChunks: number
+  /** Total silence inserted to keep audio on the video clock */
+  audioSilenceMs: number
 }
 
 export interface WorkerDoneMessage {
@@ -79,6 +88,8 @@ export interface WorkerDoneMessage {
   droppedFrames: number
   processedFrames: number
   avgEncodeMs: number
+  audioDroppedChunks: number
+  audioSilenceMs: number
 }
 
 export interface WorkerErrorMessage {
@@ -100,6 +111,62 @@ interface WorkerScopeLike {
 
 const workerScope = self as unknown as WorkerScopeLike
 
+/** How long to hold an audio block while the encoder catches up before giving it up */
+const AUDIO_STALL_MS = 500
+const AUDIO_MAX_QUEUE = 24
+/** Audio kept from before the first video frame, so the clip never starts with a hole */
+const AUDIO_PREROLL_US = 500_000
+/** Drift smaller than this is capture jitter; larger drift is corrected once it persists */
+const AUDIO_DRIFT_SEC = 0.04
+const AUDIO_DRIFT_BLOCKS = 3
+/** Capture timestamps never run backwards by this much unless the browser changed their origin */
+const AUDIO_REBASE_US = 100_000
+/** A jump this large is a real dropout and is corrected immediately */
+const AUDIO_JUMP_SEC = 0.2
+
+interface AudioBlock {
+  tsUs: number
+  sampleRate: number
+  frames: number
+  planes: Float32Array<ArrayBuffer>[]
+}
+
+/**
+ * Maps AudioData timestamps (whose origin is browser-specific) onto the wall clock shared with
+ * the main thread. A block can only arrive late, never early, so the smallest observed
+ * "arrival - capture" gap is the true offset. Two rolling 1s windows let it follow clock drift.
+ */
+class AudioClock {
+  private current = Infinity
+  private previous = Infinity
+  private windowStartMs = -Infinity
+  private shiftUs = 0
+  private lastEndUs = -Infinity
+
+  /** Updates the estimate and normalizes `block.tsUs` onto one continuous capture clock. */
+  observe(block: AudioBlock) {
+    const nowMs = performance.now()
+    // Chromium switches a new track's timestamp origin after its first few blocks, moving
+    // timestamps back by ~1s in continuous audio. Stitch across it, or the clock is off by that.
+    const backwardsUs = this.lastEndUs - (block.tsUs + this.shiftUs)
+    if (Number.isFinite(backwardsUs) && backwardsUs > AUDIO_REBASE_US) this.shiftUs += backwardsUs
+    block.tsUs += this.shiftUs
+
+    if (nowMs - this.windowStartMs > 1000) {
+      this.previous = this.current
+      this.current = Infinity
+      this.windowStartMs = nowMs
+    }
+    const endUs = block.tsUs + (block.frames / block.sampleRate) * 1_000_000
+    this.lastEndUs = endUs
+    this.current = Math.min(this.current, (performance.timeOrigin + nowMs) * 1000 - endUs)
+  }
+
+  toEpochUs(tsUs: number): number {
+    return tsUs + Math.min(this.current, this.previous)
+  }
+}
+
 interface EncoderSession {
   output: Output<Mp4OutputFormat | WebMOutputFormat, BufferTarget>
   target: BufferTarget
@@ -116,7 +183,17 @@ interface EncoderSession {
     bitrate: number
   } | null
   audioConfigured: boolean
-  audioBaseUs: number | null
+  /** Wall-clock µs of PTS 0 for BOTH tracks; null until the first video frame arrives */
+  startEpochUs: number | null
+  audioClock: AudioClock
+  audioPreRoll: AudioBlock[]
+  /** Samples already on the audio timeline: the audio PTS is always this divided by the rate */
+  audioFramesWritten: number
+  /** Samples lost to a stall, to be written as silence before the next block */
+  audioFramesOwed: number
+  audioDriftBlocks: number
+  audioDroppedChunks: number
+  audioSilenceFrames: number
   lastAudioTsSec: number
   muxCodec: MuxVideoCodec
   container: MuxContainer
@@ -139,6 +216,7 @@ interface EncoderSession {
   canceled: boolean
   statsTimer: ReturnType<typeof setInterval> | null
   lastPostedProcessed: number
+  lastPostedQueue: number
 }
 
 let session: EncoderSession | null = null
@@ -155,21 +233,45 @@ function getAvgEncodeMs(s: EncoderSession): number {
   return s.encodeTimeCount > 0 ? s.encodeTimeSumMs / s.encodeTimeCount : 0
 }
 
+function audioCounters(s: EncoderSession) {
+  return {
+    audioDroppedChunks: s.audioDroppedChunks,
+    audioSilenceMs: s.audioConfig
+      ? Math.round((s.audioSilenceFrames / s.audioConfig.sampleRate) * 1000)
+      : 0,
+  }
+}
+
 function postStats(s: EncoderSession, force = false) {
   if (s.canceled) return
-  if (!force && s.processedFrames === s.lastPostedProcessed && s.videoEncoder.encodeQueueSize === 0) {
+  const queueSize = s.videoEncoder.encodeQueueSize
+  if (!force && s.processedFrames === s.lastPostedProcessed && queueSize === s.lastPostedQueue) {
     return
   }
   s.lastPostedProcessed = s.processedFrames
+  s.lastPostedQueue = queueSize
   post({
     type: 'stats',
     encodedFrames: s.encodedFrames,
     droppedFrames: s.droppedFrames,
-    queueSize: s.videoEncoder.encodeQueueSize,
+    queueSize,
     processedFrames: s.processedFrames,
     avgEncodeMs: getAvgEncodeMs(s),
     hasAudio: s.audioSource !== null,
+    ...audioCounters(s),
   })
+}
+
+/** Reports a fatal error exactly once per session and tears it down */
+function failSession(s: EncoderSession, message: string) {
+  if (s.canceled) return
+  if (session === s) session = null
+  void teardownSession(s, true)
+  post({ type: 'error', message, fatal: true })
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function buildAudioEncoderConfig(
@@ -234,6 +336,7 @@ async function teardownSession(s: EncoderSession | null, cancelOutput: boolean) 
     s.statsTimer = null
   }
   s.frameStartTimes.clear()
+  s.audioPreRoll = []
 
   if (s.audioReader) {
     try {
@@ -256,6 +359,143 @@ async function teardownSession(s: EncoderSession | null, cancelOutput: boolean) 
   }
 }
 
+function readAudioBlock(audioData: AudioData): AudioBlock {
+  const frames = audioData.numberOfFrames
+  const planes: Float32Array<ArrayBuffer>[] = []
+  for (let c = 0; c < Math.min(2, audioData.numberOfChannels); c++) {
+    const plane = new Float32Array(frames)
+    audioData.copyTo(plane, { planeIndex: c, format: 'f32-planar' })
+    planes.push(plane)
+  }
+  return { tsUs: audioData.timestamp, sampleRate: audioData.sampleRate, frames, planes }
+}
+
+/** Appends samples (or silence when `block` is null) at the exact end of the audio timeline */
+function writeAudio(s: EncoderSession, block: AudioBlock | null, offset: number, frames: number) {
+  if (!s.audioEncoder || !s.audioConfig || frames <= 0) return
+  const { sampleRate, numberOfChannels } = s.audioConfig
+  const data = new Float32Array(frames * numberOfChannels)
+  if (block) {
+    for (let c = 0; c < numberOfChannels; c++) {
+      const plane = block.planes[Math.min(c, block.planes.length - 1)]
+      data.set(plane.subarray(offset, offset + frames), c * frames)
+    }
+  }
+  const audio = new AudioData({
+    format: 'f32-planar',
+    sampleRate,
+    numberOfFrames: frames,
+    numberOfChannels,
+    timestamp: Math.round((s.audioFramesWritten / sampleRate) * 1_000_000),
+    data,
+  })
+  try {
+    s.audioEncoder.encode(audio)
+    s.audioFramesWritten += frames
+  } finally {
+    audio.close()
+  }
+}
+
+/** Waits briefly for a busy encoder. Returns false if it stayed stalled. */
+async function waitForAudioEncoder(s: EncoderSession): Promise<boolean> {
+  const deadline = performance.now() + AUDIO_STALL_MS
+  while (s.audioEncoder?.state === 'configured' && !s.canceled) {
+    if (s.audioEncoder.encodeQueueSize < AUDIO_MAX_QUEUE) return true
+    if (performance.now() >= deadline) return false
+    await sleep(5)
+  }
+  return false
+}
+
+async function writeSilence(s: EncoderSession, frames: number, sampleRate: number) {
+  let left = frames
+  while (left > 0 && (await waitForAudioEncoder(s))) {
+    const count = Math.min(left, sampleRate)
+    writeAudio(s, null, 0, count)
+    s.audioSilenceFrames += count
+    left -= count
+  }
+}
+
+/**
+ * Places a block on the shared A/V timeline. Contiguous blocks are appended sample for sample.
+ * Holes become silence and overlaps are trimmed, so audio can neither slide nor compress.
+ */
+async function placeAudioBlock(s: EncoderSession, block: AudioBlock) {
+  if (!s.audioEncoder || !s.audioConfig || s.startEpochUs === null) return
+
+  // Match AudioEncoder sampleRate/channels to the actual incoming mic AudioData
+  if (!s.audioConfigured) {
+    const channels = block.planes.length === 1 ? 1 : 2
+    if (
+      block.sampleRate !== s.audioConfig.sampleRate ||
+      channels !== s.audioConfig.numberOfChannels
+    ) {
+      s.audioConfig.sampleRate = block.sampleRate
+      s.audioConfig.numberOfChannels = channels
+      s.audioEncoder.configure(
+        buildAudioEncoderConfig(
+          s.audioConfig.codec,
+          block.sampleRate,
+          channels,
+          s.audioConfig.bitrate
+        )
+      )
+    }
+    s.audioConfigured = true
+  }
+
+  const rate = s.audioConfig.sampleRate
+  if (block.sampleRate !== rate) {
+    // The encoder cannot switch rates mid-track. Its time is filled in by the next good block.
+    s.audioDroppedChunks += 1
+    return
+  }
+
+  const wantedStart = Math.round(
+    ((s.audioClock.toEpochUs(block.tsUs) - s.startEpochUs) * rate) / 1_000_000
+  )
+  let skip = 0
+  let gap = 0
+  const isFirst = s.audioFramesWritten === 0 && s.audioFramesOwed === 0
+  const drift = wantedStart - s.audioFramesWritten - s.audioFramesOwed
+  if (isFirst) {
+    if (wantedStart + block.frames <= 0) return // Entirely before the first video frame
+    skip = Math.max(0, -wantedStart)
+    gap = Math.max(0, wantedStart)
+  } else {
+    s.audioDriftBlocks = Math.abs(drift) > AUDIO_DRIFT_SEC * rate ? s.audioDriftBlocks + 1 : 0
+    if (s.audioDriftBlocks >= AUDIO_DRIFT_BLOCKS || Math.abs(drift) > AUDIO_JUMP_SEC * rate) {
+      skip = Math.max(0, -drift)
+      gap = Math.max(0, drift)
+      if (skip < block.frames) s.audioDriftBlocks = 0
+    }
+  }
+  if (skip >= block.frames) return
+
+  if (!(await waitForAudioEncoder(s))) {
+    if (s.canceled || s.audioEncoder.state !== 'configured') return
+    // Keep the lost time as a debt so everything after it stays in sync
+    s.audioFramesOwed += gap + block.frames - skip
+    s.audioDroppedChunks += 1
+    if (s.audioDroppedChunks === 1) {
+      post({
+        type: 'error',
+        message: 'Audio encoder stalled; the gap was filled with silence',
+        fatal: false,
+      })
+    }
+    return
+  }
+  const silence = s.audioFramesOwed + gap
+  if (silence > 0) {
+    s.audioFramesOwed = 0
+    await writeSilence(s, silence, rate)
+  }
+  writeAudio(s, block, skip, block.frames - skip)
+}
+
 function startAudioLoop(s: EncoderSession, readable: ReadableStream<AudioData>) {
   const reader = readable.getReader()
   s.audioReader = reader
@@ -267,48 +507,22 @@ function startAudioLoop(s: EncoderSession, readable: ReadableStream<AudioData>) 
         if (done) break
         if (!audioData) continue
 
-        if (s.stopping || s.canceled || !s.audioEncoder || !s.audioConfig) {
-          audioData.close()
-          break
-        }
-
+        let block: AudioBlock
         try {
-          // Match AudioEncoder sampleRate/channels to the actual incoming mic AudioData
-          if (!s.audioConfigured) {
-            const actualRate = audioData.sampleRate
-            const actualChannels = audioData.numberOfChannels === 1 ? 1 : 2
-            if (
-              actualRate !== s.audioConfig.sampleRate ||
-              actualChannels !== s.audioConfig.numberOfChannels
-            ) {
-              s.audioConfig.sampleRate = actualRate
-              s.audioConfig.numberOfChannels = actualChannels
-              s.audioEncoder.configure(
-                buildAudioEncoderConfig(
-                  s.audioConfig.codec,
-                  actualRate,
-                  actualChannels,
-                  s.audioConfig.bitrate
-                )
-              )
-            }
-            s.audioConfigured = true
-          }
-
-          if (s.audioBaseUs === null) {
-            s.audioBaseUs = audioData.timestamp
-          }
-
-          // Backpressure guard so audio never runs away if encoder stalls
-          if (s.audioEncoder.state === 'configured' && s.audioEncoder.encodeQueueSize < 24) {
-            s.audioEncoder.encode(audioData)
-          }
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          post({ type: 'error', message: `Audio encode error: ${message}`, fatal: false })
+          block = readAudioBlock(audioData)
         } finally {
           audioData.close()
         }
+        if (s.canceled || s.audioEncoder?.state !== 'configured') break
+        s.audioClock.observe(block)
+        s.audioPreRoll.push(block)
+
+        // Without a first video frame there is no time zero yet: hold only the newest audio
+        if (s.startEpochUs === null) {
+          while (block.tsUs - s.audioPreRoll[0].tsUs > AUDIO_PREROLL_US) s.audioPreRoll.shift()
+          continue
+        }
+        for (const pending of s.audioPreRoll.splice(0)) await placeAudioBlock(s, pending)
       }
     } catch (err) {
       if (!s.stopping && !s.canceled) {
@@ -340,12 +554,13 @@ async function handleInit(msg: WorkerInitMessage) {
 
   const output = new Output({ format, target })
   const videoSource = new EncodedVideoPacketSource(msg.muxCodec)
-  output.addVideoTrack(videoSource, {
-    frameRate: msg.fps,
-  })
+  // `frameRate` snaps every PTS to its grid, which would collapse two jittery camera frames into
+  // one timestamp. Only declare it when the timestamps are generated on that grid.
+  output.addVideoTrack(videoSource, msg.constantFrameRate ? { frameRate: msg.fps } : {})
 
   const wantAudio = Boolean(msg.audioCodec && msg.audioReadable)
   let s!: EncoderSession
+  let earlyError: Error | null = null
 
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => {
@@ -373,21 +588,23 @@ async function handleInit(msg: WorkerInitMessage) {
           return s.videoSource.add(packet, sendMeta ? meta : undefined)
         })
         .catch((err) => {
-          if (s.canceled) return
-          const message = err instanceof Error ? err.message : String(err)
-          post({ type: 'error', message: `Video mux error: ${message}`, fatal: true })
+          failSession(s, `Video mux error: ${err instanceof Error ? err.message : String(err)}`)
         })
 
       s.encodedFrames += 1
     },
     error: (err) => {
-      if (!s || s.canceled) return
-      post({ type: 'error', message: `VideoEncoder error: ${err.message}`, fatal: true })
+      if (s) failSession(s, `VideoEncoder error: ${err.message}`)
+      else earlyError = err
     },
   })
 
   const videoConfig = buildVideoEncoderConfig(msg)
   videoEncoder.configure(videoConfig)
+  // Report the queue draining too, so the main thread never throttles on a stale depth
+  videoEncoder.ondequeue = () => {
+    if (s) postStats(s)
+  }
 
   // Configure audio encoder BEFORE adding audio track to output so a configure failure
   // never leaves an empty orphan audio track inside the MP4 container.
@@ -411,16 +628,11 @@ async function handleInit(msg: WorkerInitMessage) {
       output: (chunk, meta) => {
         if (!s || s.canceled || !s.audioSource) return
         let packet = EncodedPacket.fromEncodedChunk(chunk)
-        // Rebase audio clock to start at 0s so it aligns with video presentation timestamps
-        const baseSec = (s.audioBaseUs ?? chunk.timestamp) / 1_000_000
-        let rebasedTs = packet.timestamp - baseSec
-        if (rebasedTs < 0) rebasedTs = 0
-        if (rebasedTs <= s.lastAudioTsSec && s.audioMetaSent) {
-          rebasedTs = s.lastAudioTsSec + 0.0001
-        }
-        s.lastAudioTsSec = rebasedTs
-        if (rebasedTs !== packet.timestamp) {
-          packet = packet.clone({ timestamp: rebasedTs })
+        // Input was already stamped on the shared A/V clock: only guard against encoder rounding
+        const ts = Math.max(0, packet.timestamp, s.lastAudioTsSec + 0.0001)
+        s.lastAudioTsSec = ts
+        if (ts !== packet.timestamp) {
+          packet = packet.clone({ timestamp: ts })
         }
 
         const sendMeta = !s.audioMetaSent || Boolean(meta?.decoderConfig)
@@ -463,6 +675,9 @@ async function handleInit(msg: WorkerInitMessage) {
   }
 
   await output.start()
+  if (earlyError || videoEncoder.state !== 'configured') {
+    throw earlyError ?? new Error('Video encoder rejected its configuration')
+  }
 
   const mimeType =
     msg.container === 'mp4'
@@ -480,7 +695,14 @@ async function handleInit(msg: WorkerInitMessage) {
     audioLoopDone: null,
     audioConfig,
     audioConfigured,
-    audioBaseUs: null,
+    startEpochUs: null,
+    audioClock: new AudioClock(),
+    audioPreRoll: [],
+    audioFramesWritten: 0,
+    audioFramesOwed: 0,
+    audioDriftBlocks: 0,
+    audioDroppedChunks: 0,
+    audioSilenceFrames: 0,
     lastAudioTsSec: -1,
     muxCodec: msg.muxCodec,
     container: msg.container,
@@ -503,6 +725,7 @@ async function handleInit(msg: WorkerInitMessage) {
     canceled: false,
     statsTimer: null,
     lastPostedProcessed: 0,
+    lastPostedQueue: 0,
   }
 
   session = s
@@ -526,6 +749,9 @@ function handleFrame(msg: WorkerFrameMessage) {
   if (!s || s.stopping || s.canceled) {
     frame.close()
     return
+  }
+  if (s.startEpochUs === null) {
+    s.startEpochUs = (msg.startEpochMs ?? performance.timeOrigin + performance.now()) * 1000
   }
 
   // Always enforce strict queue backpressure inside the worker too
@@ -593,9 +819,7 @@ function handleFrame(msg: WorkerFrameMessage) {
     s.processedFrames += 1
   }
 
-  if (s.processedFrames % 10 === 0 || s.videoEncoder.encodeQueueSize >= s.maxQueueSize - 1) {
-    postStats(s)
-  }
+  postStats(s, true)
 }
 
 async function handleStop() {
@@ -624,7 +848,7 @@ async function handleStop() {
     if (s.audioLoopDone) {
       await Promise.race([
         s.audioLoopDone,
-        new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+        sleep(1000),
       ])
     }
 
@@ -657,6 +881,7 @@ async function handleStop() {
       droppedFrames: s.droppedFrames,
       processedFrames: s.processedFrames,
       avgEncodeMs: getAvgEncodeMs(s),
+      ...audioCounters(s),
     }
 
     await teardownSession(s, false)
@@ -664,10 +889,7 @@ async function handleStop() {
 
     post({ type: 'done', buffer, mimeType, ...doneStats }, [buffer])
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    await teardownSession(s, true)
-    session = null
-    post({ type: 'error', message: `Finalize failed: ${message}`, fatal: true })
+    failSession(s, `Finalize failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
 

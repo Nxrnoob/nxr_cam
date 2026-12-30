@@ -15,13 +15,20 @@ function ensureAudio(): { ctx: AudioContext; out: GainNode; noise: AudioBuffer }
   const Ctor = getAudioContextCtor()
   if (!Ctor) return null
 
+  let createdCtx: AudioContext | null = null
   try {
     if (!audioCtx || audioCtx.state === 'closed') {
-      audioCtx = new Ctor()
-      masterGain = audioCtx.createGain()
-      masterGain.gain.value = 0.55
-      masterGain.connect(audioCtx.destination)
-      noiseBuffer = createNoiseBuffer(audioCtx, 0.12)
+      const ctx = new Ctor()
+      createdCtx = ctx
+      const gain = ctx.createGain()
+      gain.gain.value = 0.55
+      gain.connect(ctx.destination)
+      const noise = createNoiseBuffer(ctx, 0.12)
+      // Assign only after the whole graph built successfully so a partial
+      // initialization never leaves dangling globals.
+      audioCtx = ctx
+      masterGain = gain
+      noiseBuffer = noise
     }
 
     if (audioCtx.state === 'suspended') {
@@ -32,6 +39,18 @@ function ensureAudio(): { ctx: AudioContext; out: GainNode; noise: AudioBuffer }
     if (!masterGain || !noiseBuffer) return null
     return { ctx: audioCtx, out: masterGain, noise: noiseBuffer }
   } catch {
+    if (createdCtx) {
+      try {
+        if (createdCtx.state !== 'closed') void createdCtx.close().catch(() => {})
+      } catch {
+        // ignore
+      }
+      if (audioCtx === createdCtx) {
+        audioCtx = null
+        masterGain = null
+        noiseBuffer = null
+      }
+    }
     return null
   }
 }

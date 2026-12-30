@@ -30,7 +30,30 @@ export interface StampRenderOptions {
   fps?: number
   isBw?: boolean
   dateFormat?: StampDateFormat
+  /** Real battery level 0..1; when omitted no battery icon is drawn. */
   batteryLevel?: number
+  /** Actual capture/re-grade timestamp (defaults to now). */
+  now?: Date
+  /** Amber accent used by film-edge markings (matches CSS `--amber`). */
+  accentColor?: string
+}
+
+const DEFAULT_ACCENT = '#e08e36'
+
+function colorWithAlpha(color: string, alpha: number): string {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim())
+  if (!m) return color
+  let hex = m[1]
+  if (hex.length === 3) {
+    hex = hex
+      .split('')
+      .map((c) => c + c)
+      .join('')
+  }
+  const r = parseInt(hex.slice(0, 2), 16)
+  const g = parseInt(hex.slice(2, 4), 16)
+  const b = parseInt(hex.slice(4, 6), 16)
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
 // Standard 7-segment bitmask: bits 0..6 map to segments a, b, c, d, e, f, g
@@ -207,22 +230,35 @@ export class StampRenderer {
     return `${hh}:${mm}:${ss}`
   }
 
-  private formatTapeCounter(totalSec: number): string {
+  private formatTapeCounter(totalSec: number, fps = 30): string {
     const safeSec = Math.max(0, totalSec)
-    const h = Math.floor(safeSec / 3600)
-    const m = Math.floor((safeSec % 3600) / 60).toString().padStart(2, '0')
-    const s = Math.floor(safeSec % 60).toString().padStart(2, '0')
-    return `${h}:${m}:${s}`
+    const safeFps = Math.max(1, Math.round(fps || 30))
+    // Frame-accurate total so fractional recordingSeconds yields real :FF values
+    const totalFrames = Math.floor(safeSec * safeFps + 1e-4)
+    const wholeSec = Math.floor(totalFrames / safeFps)
+    const h = Math.floor(wholeSec / 3600)
+    const m = Math.floor((wholeSec % 3600) / 60)
+      .toString()
+      .padStart(2, '0')
+    const s = (wholeSec % 60).toString().padStart(2, '0')
+    const f = (totalFrames % safeFps).toString().padStart(2, '0')
+    return `${h}:${m}:${s}:${f}`
   }
 
   private formatTimecode(totalSec: number, fps = 30, includeFrames = false): string {
     const safeSec = Math.max(0, totalSec)
     const safeFps = Math.max(1, Math.round(fps || 30))
-    const h = Math.floor(safeSec / 3600).toString().padStart(2, '0')
-    const m = Math.floor((safeSec % 3600) / 60).toString().padStart(2, '0')
-    const s = Math.floor(safeSec % 60).toString().padStart(2, '0')
+    const totalFrames = Math.floor(safeSec * safeFps + 1e-4)
+    const wholeSec = Math.floor(totalFrames / safeFps)
+    const h = Math.floor(wholeSec / 3600)
+      .toString()
+      .padStart(2, '0')
+    const m = Math.floor((wholeSec % 3600) / 60)
+      .toString()
+      .padStart(2, '0')
+    const s = (wholeSec % 60).toString().padStart(2, '0')
     if (!includeFrames) return `${h}:${m}:${s}`
-    const f = Math.floor(((safeSec % 1) * safeFps) % safeFps).toString().padStart(2, '0')
+    const f = (totalFrames % safeFps).toString().padStart(2, '0')
     return `${h}:${m}:${s}:${f}`
   }
 
@@ -526,13 +562,16 @@ export class StampRenderer {
     dateStr: string,
     frameNo: string,
     stockCode: string,
-    isBw: boolean
+    isBw: boolean,
+    accentColor: string = DEFAULT_ACCENT
   ) {
     const isLandscape = w >= h
     const minDim = Math.min(w, h)
     const rebateColor = '#09090a'
-    const edgeColor = isBw ? 'rgba(232, 230, 224, 0.88)' : '#e08e36'
-    const tickColor = isBw ? 'rgba(232, 230, 224, 0.56)' : 'rgba(224, 142, 54, 0.62)'
+    const edgeColor = isBw ? 'rgba(232, 230, 224, 0.88)' : accentColor
+    const tickColor = isBw
+      ? 'rgba(232, 230, 224, 0.56)'
+      : colorWithAlpha(accentColor, 0.62)
     const seed = hashSeed(`${stockCode}|${frameNo}`)
 
     if (isLandscape) {
@@ -700,23 +739,63 @@ export class StampRenderer {
     const targetH = Math.max(180, Math.round(srcH * scale))
     this.resize(targetW, targetH)
 
-    const now = new Date()
+    const now =
+      options.now instanceof Date && !Number.isNaN(options.now.getTime())
+        ? options.now
+        : new Date()
     const safeFps = Math.max(1, Math.round(options.fps || 30))
     const isBw = Boolean(options.isBw)
     const dateFormat: StampDateFormat = options.dateFormat ?? 'ymd'
-    const battery = options.batteryLevel ?? 0.78
-    const batteryBucket = Math.round(Math.max(0, Math.min(1, battery)) * 3)
+    const hasBattery =
+      typeof options.batteryLevel === 'number' && Number.isFinite(options.batteryLevel)
+    const battery = hasBattery ? Math.max(0, Math.min(1, options.batteryLevel as number)) : null
+    const batteryKey = battery === null ? 'no-batt' : String(Math.round(battery * 3))
+    const accent = (options.accentColor || DEFAULT_ACCENT).trim() || DEFAULT_ACCENT
     const dateStr = this.formatDate(now, dateFormat)
     const clockStr = this.formatClock(now)
     const vhsTimeStr = this.formatVhsTime(now)
     const vhsDateStr = this.formatVhsDate(now)
-    const tapeStr = this.formatTapeCounter(options.recordingSeconds)
+    const tapeStr = this.formatTapeCounter(options.recordingSeconds, safeFps)
     const tcFramesStr = this.formatTimecode(options.recordingSeconds, safeFps, true)
     const rawStock = (options.stockName || '').trim()
     const stock = (rawStock || 'DIGITAL RAW').toUpperCase()
     const stockCode = mapFilmEdgeCode(rawStock)
     const frameNo = String((options.frameCount ?? 0) + 1).padStart(2, '0')
-    const key = `${options.mode}|${options.isRecording ? 1 : 0}|${tcFramesStr}|${safeFps}|${isBw ? 1 : 0}|${dateFormat}|${dateStr}|${clockStr}|${batteryBucket}|${stockCode}|${frameNo}|${targetW}x${targetH}`
+    const sizeKey = `${targetW}x${targetH}`
+    const bwKey = isBw ? 1 : 0
+
+    // Cache key includes ONLY values actually used by the active mode, plus the
+    // FULL display stock name (never a 18-char slice) so different stocks never collide.
+    let key: string
+    switch (options.mode) {
+      case 'date':
+        key = `date|${bwKey}|${dateFormat}|${dateStr}|${sizeKey}`
+        break
+      case 'datetime':
+        key = `datetime|${bwKey}|${dateFormat}|${dateStr}|${clockStr.slice(0, 5)}|${sizeKey}`
+        break
+      case 'timecode':
+        key = options.isRecording
+          ? `timecode|1|${bwKey}|${tcFramesStr}|${safeFps}|${sizeKey}`
+          : `timecode|0|${bwKey}|${dateFormat}|${dateStr}|${clockStr}|${safeFps}|${sizeKey}`
+        break
+      case 'camcorder':
+        key = `camcorder|${options.isRecording ? 1 : 0}|${bwKey}|${dateFormat}|${dateStr}|${tcFramesStr}|${batteryKey}|${sizeKey}`
+        break
+      case 'vhs':
+        key = `vhs|${options.isRecording ? 1 : 0}|${bwKey}|${vhsTimeStr}|${vhsDateStr}|${tapeStr}|${safeFps}|${sizeKey}`
+        break
+      case 'filmframe':
+        key = `filmframe|${bwKey}|${dateFormat}|${dateStr}|${frameNo}|${stock}|${stockCode}|${accent}|${sizeKey}`
+        break
+      case 'cine':
+        key = options.isRecording
+          ? `cine|1|${bwKey}|${tcFramesStr}|${sizeKey}`
+          : `cine|0|${bwKey}|${dateFormat}|${dateStr}|${sizeKey}`
+        break
+      default:
+        key = `${options.mode}|${sizeKey}`
+    }
     if (key === this.lastKey) return false
     this.lastKey = key
 
@@ -770,7 +849,7 @@ export class StampRenderer {
     }
 
     if (options.mode === 'camcorder') {
-      // 90s MiniDV Handycam OSD (zero blur, solid #080809 key edge, drawn battery bar)
+      // 90s MiniDV Handycam OSD (zero blur, solid #080809 key edge)
       const pxScale = Math.max(2, Math.round(minDim * 0.0042))
       const osdWhite = '#f2f2ee'
       const osdRed = isBw ? osdWhite : '#ff3b30'
@@ -783,12 +862,16 @@ export class StampRenderer {
         drawBitmapText(ctx, 'STBY', padX + 7 * pxScale, padY, pxScale, osdWhite)
       }
 
-      // Top-right: SP + geometric 3-bar battery icon
-      const battW = 12 * pxScale
-      const battX = w - padX - battW
-      const battColor = battery <= 0.2 && !isBw ? '#ff453a' : osdWhite
-      drawBatteryIcon(ctx, battX, padY, pxScale, battery, battColor)
-      drawBitmapText(ctx, 'SP', battX - 3 * pxScale, padY, pxScale, osdWhite, { align: 'right' })
+      // Top-right: SP + battery icon ONLY when a real batteryLevel 0..1 is passed
+      if (battery !== null) {
+        const battW = 12 * pxScale
+        const battX = w - padX - battW
+        const battColor = battery <= 0.2 && !isBw ? '#ff453a' : osdWhite
+        drawBatteryIcon(ctx, battX, padY, pxScale, battery, battColor)
+        drawBitmapText(ctx, 'SP', battX - 3 * pxScale, padY, pxScale, osdWhite, { align: 'right' })
+      } else {
+        drawBitmapText(ctx, 'SP', w - padX, padY, pxScale, osdWhite, { align: 'right' })
+      }
 
       const botLineY = h - padY - BITMAP_GLYPH_ROWS * pxScale
       drawBitmapText(ctx, dateStr, padX, botLineY, pxScale, osdWhite)
@@ -797,54 +880,48 @@ export class StampRenderer {
     }
 
     if (options.mode === 'timecode') {
-      // Cinema viewfinder timecode stamp with :FF frame counter & fps tag
-      const sz = Math.round(baseFont * 0.72)
-      ctx.font = `500 ${sz}px "IBM Plex Mono", monospace`
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.85)'
-      ctx.shadowBlur = Math.max(2, Math.round(sz * 0.14))
-      ctx.textBaseline = 'bottom'
-      ctx.textAlign = 'right'
-      ctx.fillStyle = 'rgba(244, 243, 239, 0.94)'
-      const rightLabel = options.isRecording
-        ? `TC ${tcFramesStr}  ${safeFps}P`
-        : `${dateStr}  ${clockStr}  ${safeFps}P`
-      ctx.fillText(rightLabel, w - padX, h - padY)
+      // Crisp bitmap-font viewfinder timecode with real :FF frame counter & fps tag
+      // (no blurry fillText / shadowBlur).
+      const pxScale = Math.max(2, Math.round(minDim * 0.0046))
+      const osdWhite = '#f4f3ef'
+      const osdRed = isBw ? osdWhite : '#ff3b30'
 
       if (options.isRecording) {
-        const dotR = Math.round(sz * 0.28)
-        const recX = padX + dotR
-        const recY = padY + sz * 0.55
-        ctx.textBaseline = 'middle'
-        ctx.textAlign = 'left'
-        ctx.fillStyle = isBw ? '#f4f3ef' : '#e53935'
-        ctx.beginPath()
-        ctx.arc(recX, recY, dotR, 0, Math.PI * 2)
-        ctx.fill()
-        ctx.fillStyle = 'rgba(244, 243, 239, 0.95)'
-        ctx.fillText('REC', recX + dotR * 2.2, recY + 1)
+        drawRecDot(ctx, padX, padY, pxScale, osdRed)
+        drawBitmapText(ctx, 'REC', padX + 7 * pxScale, padY, pxScale, osdRed)
+        drawBitmapText(ctx, `${safeFps}P`, w - padX, padY, pxScale, osdWhite, { align: 'right' })
+      } else {
+        drawBitmapText(ctx, 'TC', padX, padY, pxScale, osdWhite)
+        drawBitmapText(ctx, `${safeFps}P`, w - padX, padY, pxScale, osdWhite, { align: 'right' })
       }
+
+      const botLineY = h - padY - BITMAP_GLYPH_ROWS * pxScale
+      const maxW = w - padX * 2
+      let rightLabel = options.isRecording ? `TC ${tcFramesStr}` : `${dateStr}  ${clockStr}`
+      if (!options.isRecording && measureBitmapText(rightLabel, pxScale) > maxW) {
+        rightLabel = `${dateStr}  ${clockStr.slice(0, 5)}`
+      }
+      drawBitmapText(ctx, rightLabel, w - padX, botLineY, pxScale, osdWhite, { align: 'right' })
       return true
     }
 
     if (options.mode === 'filmframe') {
-      this.renderFilmFrame(ctx, w, h, dateStr, frameNo, stockCode, isBw)
+      this.renderFilmFrame(ctx, w, h, dateStr, frameNo, stockCode, isBw, accent)
       return true
     }
 
     if (options.mode === 'cine') {
-      // Dynamic 2.39:1 cinema scope matte (gracefully clamped on portrait so it never slits the frame)
+      // Dynamic 2.39:1 cinema scope matte on landscape only.
+      // Portrait never invents a fake 0.72 letterbox or a burned-in LUT watermark.
       const aspect = w / Math.max(1, h)
+      if (aspect < 1.15) {
+        return true
+      }
+
       let barH = 0
-      if (aspect >= 1.15) {
-        if (aspect < 2.39) {
-          const activeH = w / 2.39
-          barH = Math.round((h - activeH) / 2)
-        }
-      } else {
-        // Portrait fallback: gentle letterbox framing that keeps the subject open
-        const targetRatio = Math.max(aspect * 1.18, 0.72)
-        const activeH = w / targetRatio
-        barH = Math.max(0, Math.round((h - activeH) / 2))
+      if (aspect < 2.39) {
+        const activeH = w / 2.39
+        barH = Math.round((h - activeH) / 2)
       }
 
       if (barH > 0) {
@@ -852,28 +929,32 @@ export class StampRenderer {
         ctx.fillRect(0, 0, w, barH)
         ctx.fillRect(0, h - barH, w, barH)
 
-        const sz = Math.max(10, Math.round(barH * 0.16))
-        ctx.font = `400 ${sz}px "IBM Plex Mono", monospace`
-        ctx.shadowBlur = 0
-        ctx.fillStyle = 'rgba(244, 243, 239, 0.56)'
-        ctx.textBaseline = 'middle'
-
-        ctx.textAlign = 'left'
-        ctx.fillText(rawStock ? stock.slice(0, 24) : '2.39:1', padX, h - barH * 0.5)
-        ctx.textAlign = 'right'
-        ctx.fillText(options.isRecording ? `REC  ${tcFramesStr}` : dateStr, w - padX, h - barH * 0.5)
+        const pxScale = Math.max(1, Math.round(barH * 0.03))
+        const textY = h - barH + Math.round((barH - BITMAP_GLYPH_ROWS * pxScale) / 2)
+        drawBitmapText(ctx, '2.39:1', padX, textY, pxScale, 'rgba(244, 243, 239, 0.68)')
+        drawBitmapText(
+          ctx,
+          options.isRecording ? `REC ${tcFramesStr}` : dateStr,
+          w - padX,
+          textY,
+          pxScale,
+          'rgba(244, 243, 239, 0.68)',
+          { align: 'right' }
+        )
       } else {
         // Already ultrawide >= 2.39:1: quiet edge caption
-        const sz = Math.round(baseFont * 0.52)
-        ctx.font = `400 ${sz}px "IBM Plex Mono", monospace`
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.78)'
-        ctx.shadowBlur = 3
-        ctx.fillStyle = 'rgba(244, 243, 239, 0.78)'
-        ctx.textBaseline = 'bottom'
-        ctx.textAlign = 'left'
-        ctx.fillText(rawStock ? stock.slice(0, 24) : '2.39:1', padX, h - padY)
-        ctx.textAlign = 'right'
-        ctx.fillText(options.isRecording ? `REC  ${tcFramesStr}` : dateStr, w - padX, h - padY)
+        const pxScale = Math.max(2, Math.round(minDim * 0.004))
+        const textY = h - padY - BITMAP_GLYPH_ROWS * pxScale
+        drawBitmapText(ctx, '2.39:1', padX, textY, pxScale, 'rgba(244, 243, 239, 0.74)')
+        drawBitmapText(
+          ctx,
+          options.isRecording ? `REC ${tcFramesStr}` : dateStr,
+          w - padX,
+          textY,
+          pxScale,
+          'rgba(244, 243, 239, 0.74)',
+          { align: 'right' }
+        )
       }
       return true
     }

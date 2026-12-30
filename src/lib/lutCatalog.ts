@@ -17,6 +17,9 @@ export const CURATED_LUT_IDS: string[] = [
   'ilford_hp_5_plus_400',
   'polaroid_690',
   'polaroid_669',
+  // Catalog has no 500T/800T tungsten stock; Portra 800 is the highest-speed
+  // real tungsten-friendly night/low-light stock present in this pack.
+  'kodak_portra_800',
 ]
 
 export const CATEGORY_LABELS: Record<string, string> = {
@@ -84,10 +87,50 @@ export function formatLutDisplayName(raw: string): string {
 
 export function isBwLut(entry: LutEntry | null): boolean {
   if (!entry) return false
+  if (entry.isBw === true) return true
   if (entry.category === 'Bw') return true
-  return /tri[- ]?x|t[- ]?max|tmax|neopan|acros|hp\s?5|fp\s?4|delta|pan\s?f|ortho|mono|ilford|xp\s?2|bw\s?400|fp-3000b|polaroid\s?66[457]|polaroid\s?672|\bir\b|\bhie\b|apx|retro\s?80s|retro\s?100/i.test(
-    `${entry.id} ${entry.name}`
+  return /tri[- ]?x|t[- ]?max|tmax|neopan|acros|hp\s?5|fp\s?4|delta|pan\s?f|ortho|mono|ilford|xp\s?2|bw\s?400|fp-3000b|polaroid\s?66[457]|polaroid\s?672|\bir\b|\bhie\b|apx|retro\s?80s|retro\s?100|b\s*&\s*w|black\s*(and|&)\s*white|monochrome/i.test(
+    `${entry.id} ${entry.name}`,
   )
+}
+
+/**
+ * Heuristic B&W check on a packed RGB8 3D LUT: returns true when every sampled
+ * output is near-neutral (max channel spread <= 8/255).
+ */
+export function detectRgbIsBw(rgb: Uint8Array): boolean {
+  if (!rgb || rgb.length < 3) return false
+  const voxels = Math.floor(rgb.length / 3)
+  const step = Math.max(1, Math.floor(voxels / 4096))
+  let maxChroma = 0
+  for (let v = 0; v < voxels; v += step) {
+    const o = v * 3
+    const r = rgb[o]
+    const g = rgb[o + 1]
+    const b = rgb[o + 2]
+    const spread = Math.max(r, g, b) - Math.min(r, g, b)
+    if (spread > maxChroma) {
+      maxChroma = spread
+      if (maxChroma > 8) return false
+    }
+  }
+  return maxChroma <= 8
+}
+
+/**
+ * Deduplicates LUT entries strictly by `id`, preserving first occurrence order.
+ * App.svelte can use this on `[...customEntries, ...catalog.entries]` so custom
+ * stocks are never listed twice.
+ */
+export function dedupeLutEntries(entries: LutEntry[]): LutEntry[] {
+  const seen = new Set<string>()
+  const out: LutEntry[] = []
+  for (const entry of entries) {
+    if (!entry || seen.has(entry.id)) continue
+    seen.add(entry.id)
+    out.push(entry)
+  }
+  return out
 }
 
 interface LoadedCatalog {
@@ -100,12 +143,15 @@ interface LoadedCatalog {
 let catalogPromise: Promise<LoadedCatalog> | null = null
 let cachedCatalog: LoadedCatalog | null = null
 const rgbaCache = new Map<string, Uint8Array>()
+// Custom LUTs live independently of the catalog fetch so they work before it
+// resolves, or if the catalog request fails entirely.
+const customEntries = new Map<string, LutEntry>()
 
 export async function loadLutCatalog(): Promise<LoadedCatalog> {
   if (cachedCatalog) return cachedCatalog
   if (catalogPromise) return catalogPromise
 
-  catalogPromise = (async () => {
+  const attempt = (async () => {
     const [metaRes, binRes] = await Promise.all([
       fetch('/luts/catalog.json'),
       fetch('/luts/film_luts.bin'),
@@ -127,11 +173,20 @@ export async function loadLutCatalog(): Promise<LoadedCatalog> {
         ...raw,
         name: formatLutDisplayName(raw.name),
         category: CATEGORY_OVERRIDES[raw.id] ?? raw.category,
+        isBw: false,
       }
+      entry.isBw = isBwLut(entry)
       entries[i] = entry
       byId.set(entry.id, entry)
       catSet.add(entry.category)
     }
+
+    // Custom LUTs registered before the catalog resolved stay reachable by id
+    // but are NOT prepended to `entries` (App spreads its own customEntries).
+    for (const custom of customEntries.values()) {
+      byId.set(custom.id, custom)
+    }
+    if (customEntries.size > 0) catSet.add('Custom')
 
     const orderedCategories = Array.from(catSet).sort((a, b) => a.localeCompare(b))
     cachedCatalog = {
@@ -143,7 +198,14 @@ export async function loadLutCatalog(): Promise<LoadedCatalog> {
     return cachedCatalog
   })()
 
-  return catalogPromise
+  catalogPromise = attempt
+  try {
+    return await attempt
+  } catch (err) {
+    // Reset so transient network errors can be retried on the next call.
+    if (catalogPromise === attempt) catalogPromise = null
+    throw err
+  }
 }
 
 export function getLoadedCatalog(): LoadedCatalog | null {
@@ -151,8 +213,12 @@ export function getLoadedCatalog(): LoadedCatalog | null {
 }
 
 export function getLutEntry(id: string | null): LutEntry | null {
-  if (!id || !cachedCatalog) return null
-  return cachedCatalog.byId.get(id) ?? null
+  if (!id) return null
+  return cachedCatalog?.byId.get(id) ?? customEntries.get(id) ?? null
+}
+
+export function getCustomLutEntries(): LutEntry[] {
+  return Array.from(customEntries.values())
 }
 
 /**
@@ -192,6 +258,29 @@ export function getLutRgbaData(entry: LutEntry): Uint8Array | null {
   }
   rgbaCache.set(entry.id, rgba)
   return rgba
+}
+
+function registerCustomEntry(entry: LutEntry): LutEntry {
+  // Strictly one entry per id (replace on re-import; never prepend duplicates).
+  customEntries.set(entry.id, entry)
+  rgbaCache.delete(entry.id)
+
+  if (cachedCatalog) {
+    cachedCatalog.byId.set(entry.id, entry)
+    const existingIdx = cachedCatalog.entries.findIndex((e) => e.id === entry.id)
+    if (existingIdx >= 0) {
+      const next = cachedCatalog.entries.slice()
+      next[existingIdx] = entry
+      cachedCatalog.entries = dedupeLutEntries(next)
+    } else if (entry.category !== 'Custom') {
+      // Non-custom custom-id entries (defensive) are appended once.
+      cachedCatalog.entries = dedupeLutEntries([...cachedCatalog.entries, entry])
+    }
+    if (!cachedCatalog.categories.includes('Custom')) {
+      cachedCatalog.categories = ['Custom', ...cachedCatalog.categories]
+    }
+  }
+  return entry
 }
 
 /**
@@ -265,18 +354,11 @@ export function parseCubeLut(text: string, fallbackName = 'Custom LUT'): LutEntr
     size,
     offset: 0,
     length: expected,
+    isBw: false,
     customRgb: rgb,
   }
-
-  if (cachedCatalog) {
-    cachedCatalog.byId.set(id, entry)
-    cachedCatalog.entries = [entry, ...cachedCatalog.entries]
-    if (!cachedCatalog.categories.includes('Custom')) {
-      cachedCatalog.categories = ['Custom', ...cachedCatalog.categories]
-    }
-  }
-
-  return entry
+  entry.isBw = isBwLut(entry) || detectRgbIsBw(rgb)
+  return registerCustomEntry(entry)
 }
 
 /**
@@ -300,18 +382,11 @@ export function registerCustomLut(stored: {
     size: stored.size,
     offset: 0,
     length: expected,
+    isBw: false,
     customRgb: stored.rgb,
   }
-  if (cachedCatalog) {
-    cachedCatalog.byId.set(entry.id, entry)
-    if (!cachedCatalog.entries.some((e) => e.id === entry.id)) {
-      cachedCatalog.entries = [entry, ...cachedCatalog.entries]
-    }
-    if (!cachedCatalog.categories.includes('Custom')) {
-      cachedCatalog.categories = ['Custom', ...cachedCatalog.categories]
-    }
-  }
-  return entry
+  entry.isBw = isBwLut(entry) || detectRgbIsBw(stored.rgb)
+  return registerCustomEntry(entry)
 }
 
 export function getCuratedMatches(entries: LutEntry[]): LutEntry[] {

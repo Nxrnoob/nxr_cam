@@ -142,7 +142,7 @@
   .range-row {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
     user-select: none;
     touch-action: none;
   }
@@ -164,7 +164,7 @@
 
   .range-val {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
     color: var(--ink);
     font-variant-numeric: tabular-nums;
   }
@@ -194,9 +194,16 @@
     align-items: center;
   }
 
+  .range-track::before {
+    content: '';
+    position: absolute;
+    inset: -13px 0;
+    min-height: 44px;
+  }
+
   .range-track:focus-visible {
-    outline: 1px solid var(--ink);
-    outline-offset: 2px;
+    outline: none;
+    box-shadow: 0 0 0 2px var(--ground), 0 0 0 3px var(--ink);
   }
 
   .range-rail {
@@ -239,10 +246,6 @@
   }
 
   @media (pointer: coarse), (max-width: 640px), (max-height: 500px) and (orientation: landscape) {
-    .range-track {
-      height: 44px;
-    }
-
     .range-tag {
       min-width: 44px;
       min-height: 44px;

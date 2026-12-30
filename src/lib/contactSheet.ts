@@ -20,7 +20,7 @@ export interface ContactSheetOptions {
 
 interface LoadedThumb {
   item: ContactSheetItem
-  source: HTMLImageElement | HTMLVideoElement | null
+  source: CanvasImageSource | null
   width: number
   height: number
   cleanup: () => void
@@ -72,7 +72,14 @@ function formatEv(ev?: number): string {
   return `EV ${v > 0 ? '+' : ''}${v.toFixed(1)}`
 }
 
-function loadImageThumb(item: ContactSheetItem): Promise<LoadedThumb> {
+async function loadImageThumb(item: ContactSheetItem, resizeWidth = 1200): Promise<LoadedThumb> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const response = await fetch(item.url)
+      const bitmap = await createImageBitmap(await response.blob(), { resizeWidth })
+      return { item, source: bitmap, width: bitmap.width, height: bitmap.height, cleanup: () => bitmap.close() }
+    } catch { /* Use an image element when bitmap decoding is unavailable. */ }
+  }
   return new Promise((resolve) => {
     const img = new Image()
     img.decoding = 'async'
@@ -298,18 +305,15 @@ export async function renderContactSheet(
   if (requestedWidth * logicalH > MAX_CANVAS_PIXELS) {
     scale = Math.sqrt(MAX_CANVAS_PIXELS / (requestedWidth * logicalH))
   }
-  const canvasW = Math.max(320, Math.round(requestedWidth * scale))
-  const canvasH = Math.max(240, Math.round(logicalH * scale))
+  scale *= 0.999
+  const canvasW = Math.max(1, Math.floor(requestedWidth * scale))
+  const canvasH = Math.max(1, Math.floor(logicalH * scale))
 
-  const loaded = await Promise.all(
-    items.map((item) => (item.kind === 'video' ? loadVideoThumb(item) : loadImageThumb(item)))
-  )
-
-  const canvas = document.createElement('canvas')
-  canvas.width = canvasW
-  canvas.height = canvasH
-
+  let canvas: HTMLCanvasElement | null = null
   try {
+    canvas = document.createElement('canvas')
+    canvas.width = canvasW
+    canvas.height = canvasH
     const ctx = canvas.getContext('2d', { alpha: false })
     if (!ctx) throw new Error('Could not acquire 2D context for contact sheet')
 
@@ -374,9 +378,10 @@ export async function renderContactSheet(
 
       for (let col = 0; col < columns; col++) {
         const idx = row * columns + col
-        if (idx >= loaded.length) break
-
-        const entry = loaded[idx]
+        if (idx >= items.length) break
+        const entry = items[idx].kind === 'video'
+          ? await loadVideoThumb(items[idx])
+          : await loadImageThumb(items[idx], Math.max(320, Math.round(frameW * 1.5)))
         const fx = stripX + stripPadX + col * (frameW + frameGap)
 
         // Frame well
@@ -388,6 +393,7 @@ export async function renderContactSheet(
         roundedRectPath(ctx, fx, frameY, frameW, frameH, Math.max(3, Math.round(frameW * 0.012)))
         ctx.clip()
 
+        try {
         if (entry.source && entry.width > 0 && entry.height > 0) {
           drawFitted(ctx, entry.source, entry.width, entry.height, fx, frameY, frameW, frameH, fit)
         } else {
@@ -403,6 +409,7 @@ export async function renderContactSheet(
           ctx.lineTo(fx + frameW * 0.35, frameY + frameH * 0.65)
           ctx.stroke()
         }
+        } finally { entry.cleanup() }
 
         // Minimal video indicator tag (no emoji)
         if (entry.item.kind === 'video') {
@@ -463,11 +470,7 @@ export async function renderContactSheet(
 
     return await canvasToBlob(canvas, format, quality)
   } finally {
-    for (const entry of loaded) {
-      entry.cleanup()
-    }
     // Release backing store immediately for mobile RAM safety.
-    canvas.width = 0
-    canvas.height = 0
+    if (canvas) { canvas.width = 0; canvas.height = 0 }
   }
 }

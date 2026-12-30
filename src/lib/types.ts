@@ -11,6 +11,37 @@ export type DoubleBlend = 'screen' | 'add' | 'multiply'
 export type FilmRateMode = 'preset' | '16' | '18' | '24' | 'timelapse'
 export type AudioProfile = 'raw' | 'voice'
 export type StampDateFormat = 'ymd' | 'dmy' | 'iso'
+export type ViewfinderFit = 'fit' | 'cover'
+export type RecorderState = 'idle' | 'starting' | 'recording' | 'stopping' | 'error'
+export type StorageResult = { ok: true } | { ok: false; reason: string }
+
+export const STAMP_LABELS: Record<StampMode, string> = {
+  off: 'Off',
+  date: 'Date',
+  datetime: 'Date+',
+  timecode: 'TC',
+  camcorder: 'DV',
+  vhs: 'VHS',
+  filmframe: '35mm',
+  cine: 'Cine',
+}
+
+export const GRADE_LABELS = {
+  lutIntensity: 'Strength',
+  exposure: 'Exposure',
+  contrast: 'Contrast',
+  shadows: 'Shadows',
+  highlights: 'Highlights',
+  saturation: 'Saturation',
+  temperature: 'Warmth',
+  tint: 'Tint',
+  grain: 'Grain',
+  grainSize: 'Grain size',
+  halation: 'Halation',
+  vignette: 'Vignette',
+  gateWeave: 'Gate weave',
+  vhsEffect: 'VHS FX',
+} as const
 
 export interface LutEntry {
   id: string
@@ -19,6 +50,8 @@ export interface LutEntry {
   size: number
   offset: number
   length: number
+  /** True for monochrome/B&W film stocks so grain omits RGB chroma noise */
+  isBw?: boolean
   /** Present only for user-imported .cube LUTs kept in memory */
   customRgb?: Uint8Array
 }
@@ -120,6 +153,10 @@ export interface FilmMeta {
   stock: string
   lutId: string | null
   ev: number
+  /** Hardware/bracket exposure value at capture time, preserved across re-grades */
+  captureEv?: number
+  /** True when the saved original blob is a pre-LUT composite (double/ND/burst) */
+  isComposite?: boolean
   stamp: StampMode
   width: number
   height: number

@@ -80,17 +80,22 @@ function formatExifDateTime(date: Date): string {
 
 function buildCommentPayload(meta: ExifMeta): Uint8Array {
   const compact: Record<string, string | number | null> = {
-    stock: meta.stock ?? 'Raw',
-    lutId: meta.lutId ?? null,
+    stock: (meta.stock ?? 'Raw').slice(0, 256),
+    lutId: meta.lutId == null ? null : meta.lutId.slice(0, 256),
     ev: Number.isFinite(meta.ev) ? Math.round((meta.ev as number) * 100) / 100 : 0,
     stamp: meta.stamp ?? 'off',
     w: Number.isFinite(meta.width) ? Math.round(meta.width as number) : 0,
     h: Number.isFinite(meta.height) ? Math.round(meta.height as number) : 0,
   }
   let json = JSON.stringify(compact)
-  // Keep well within JPEG APP1 segment limit.
-  if (json.length > 4096) {
-    json = json.slice(0, 4096)
+  const encoder = new TextEncoder()
+  while (encoder.encode(json).length > 4096) {
+    const stock = String(compact.stock)
+    const lutId = typeof compact.lutId === 'string' ? compact.lutId : ''
+    if (stock.length >= lutId.length && stock.length) compact.stock = stock.slice(0, Math.max(0, stock.length - 32))
+    else if (lutId.length) compact.lutId = lutId.slice(0, Math.max(0, lutId.length - 32))
+    else break
+    json = JSON.stringify(compact)
   }
   const text = encodeAscii(json, false)
   const out = new Uint8Array(ASCII_COMMENT_PREFIX.length + text.length)
@@ -315,11 +320,15 @@ export async function injectJpegExif(blob: Blob, meta: ExifMeta): Promise<Blob> 
     const app1 = buildApp1Segment(tiff)
     const cleaned = stripExistingExifApp1(raw)
 
-    const merged = new Uint8Array(2 + app1.length + (cleaned.length - 2))
-    merged[0] = 0xff
-    merged[1] = 0xd8
-    merged.set(app1, 2)
-    merged.set(cleaned.subarray(2), 2 + app1.length)
+    let insertAt = 2
+    if (cleaned.length >= 4 && cleaned[2] === 0xff && cleaned[3] === 0xe0) {
+      const app0Length = (cleaned[4] << 8) | cleaned[5]
+      if (app0Length >= 2 && 4 + app0Length <= cleaned.length) insertAt = 4 + app0Length
+    }
+    const merged = new Uint8Array(cleaned.length + app1.length)
+    merged.set(cleaned.subarray(0, insertAt), 0)
+    merged.set(app1, insertAt)
+    merged.set(cleaned.subarray(insertAt), insertAt + app1.length)
 
     return new Blob([merged], { type: 'image/jpeg' })
   } catch {

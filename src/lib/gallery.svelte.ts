@@ -14,6 +14,7 @@ import {
   type StorageUsageEstimate,
   type StoredGalleryRecord,
 } from './storage'
+import type { StorageResult as PersistResult } from './types'
 
 export type { StorageUsageEstimate }
 
@@ -39,6 +40,9 @@ export type GalleryItem = {
   stampMode?: StampMode
   stampDateFormat?: StampDateFormat
   ev?: number
+  captureEv?: number
+  isComposite?: boolean
+  camera?: string
   deviceLabel?: string
 }
 
@@ -54,6 +58,9 @@ export interface GalleryItemMeta {
   stampMode?: StampMode
   stampDateFormat?: StampDateFormat
   ev?: number
+  captureEv?: number
+  isComposite?: boolean
+  camera?: string
   deviceLabel?: string
 }
 
@@ -90,9 +97,10 @@ const VALID_STAMP_MODES = new Set<StampMode>([
 const VALID_DATE_FORMATS = new Set<StampDateFormat>(['ymd', 'dmy', 'iso'])
 
 // Single reactive source of truth for captures across App and GalleryView
-export const galleryState = $state<{ items: GalleryItem[]; hydrated: boolean }>({
+export const galleryState = $state<{ items: GalleryItem[]; hydrated: boolean; lastStorageError: string | null }>({
   items: [],
   hydrated: false,
+  lastStorageError: null,
 })
 
 let hydratePromise: Promise<void> | null = null
@@ -189,6 +197,9 @@ function toStoredRecord(item: GalleryItem): PersistedGalleryRecord {
   if (item.lutName !== undefined) rec.lutName = item.lutName
   if (item.lutId !== undefined) rec.lutId = item.lutId
   if (item.ev !== undefined) rec.ev = item.ev
+  if (item.captureEv !== undefined) rec.captureEv = item.captureEv
+  if (item.isComposite !== undefined) rec.isComposite = item.isComposite
+  if (item.camera !== undefined) rec.camera = item.camera
   if (item.stampMode !== undefined) rec.stamp = item.stampMode
   if (item.stampDateFormat !== undefined) rec.stampDateFormat = item.stampDateFormat
   if (item.burstFrames !== undefined) rec.burstFrames = item.burstFrames
@@ -244,6 +255,10 @@ function recordToGalleryItem(raw: unknown): GalleryItem | null {
   if (burstFrames !== undefined) item.burstFrames = burstFrames
   const ev = finiteOrUndefined(rec.ev)
   if (ev !== undefined) item.ev = ev
+  const captureEv = finiteOrUndefined(rec.captureEv)
+  if (captureEv !== undefined) item.captureEv = captureEv
+  if (typeof rec.isComposite === 'boolean') item.isComposite = rec.isComposite
+  if (typeof rec.camera === 'string') item.camera = rec.camera
   if (isValidStampMode(rec.stamp)) item.stampMode = rec.stamp
   if (isValidDateFormat(rec.stampDateFormat)) item.stampDateFormat = rec.stampDateFormat
   if (typeof rec.deviceLabel === 'string') item.deviceLabel = rec.deviceLabel
@@ -253,11 +268,19 @@ function recordToGalleryItem(raw: unknown): GalleryItem | null {
   return item
 }
 
-function persistItem(item: GalleryItem) {
-  void saveGalleryRecord(toStoredRecord(item)).catch(() => {
-    // IndexedDB failures are non-fatal; keep item in memory.
-  })
+async function persistItem(item: GalleryItem): Promise<PersistResult> {
+  try {
+    const result = await saveGalleryRecord(toStoredRecord(item))
+    galleryState.lastStorageError = result.ok ? null : result.reason
+    return result
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Could not save to browser storage.'
+    galleryState.lastStorageError = reason
+    return { ok: false, reason }
+  }
 }
+
+export function getLastStorageError(): string | null { return galleryState.lastStorageError }
 
 export function hydrateGallery(): Promise<void> {
   if (galleryState.hydrated) return Promise.resolve()
@@ -394,15 +417,30 @@ export function ensureRawUrl(itemOrId: GalleryItem | string): string | undefined
   }
 }
 
-export function removeGalleryItem(id: string) {
+/** Read an existing raw URL without creating or mutating reactive gallery state. */
+export function getRawUrl(itemOrId: GalleryItem | string): string | undefined {
+  const id = typeof itemOrId === 'string' ? itemOrId : itemOrId.id
+  const item = galleryState.items.find((entry) => entry.id === id) ??
+    (typeof itemOrId === 'string' ? undefined : itemOrId)
+  return item?.rawUrl
+}
+export const ensureOriginalUrl = ensureRawUrl
+
+export async function removeGalleryItem(id: string): Promise<PersistResult> {
   if (hydratePromise) pendingDeletes.add(id)
   const item = galleryState.items.find((i) => i.id === id)
-  if (!item) return
+  if (!item) return { ok: false, reason: 'Capture was not found.' }
   revokeItemUrls(item)
   galleryState.items = galleryState.items.filter((i) => i.id !== id)
-  void deleteGalleryRecord(id).catch(() => {
-    // Non-fatal if IndexedDB delete fails.
-  })
+  try {
+    const result = await deleteGalleryRecord(id)
+    galleryState.lastStorageError = result.ok ? null : result.reason
+    return result
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Could not delete from browser storage.'
+    galleryState.lastStorageError = reason
+    return { ok: false, reason }
+  }
 }
 
 export const deleteGalleryItem = removeGalleryItem
@@ -419,16 +457,48 @@ export function getLatestItem(): GalleryItem | null {
   return galleryState.items[0] ?? null
 }
 
-export function clearGallery() {
+export async function clearGallery(): Promise<PersistResult> {
   hydrationEpoch += 1
   pendingDeletes.clear()
   for (const item of galleryState.items) {
     revokeItemUrls(item)
   }
   galleryState.items = []
-  void clearGalleryRecords().catch(() => {
-    // Non-fatal if IndexedDB clear fails.
-  })
+  try {
+    const result = await clearGalleryRecords()
+    galleryState.lastStorageError = result.ok ? null : result.reason
+    return result
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Could not clear browser storage.'
+    galleryState.lastStorageError = reason
+    return { ok: false, reason }
+  }
+}
+
+export async function saveRegradedCopy(id: string, patch: GalleryItemPatch): Promise<GalleryItem | null> {
+  const original = galleryState.items.find((item) => item.id === id)
+  if (!original) return null
+  const mime = (patch.blob.type || patch.mime || original.mime).toLowerCase().split(';')[0]
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
+  const base = original.filename.replace(/\.[^.]+$/, '') || `nxr-${original.id}`
+  const copy: GalleryItem = {
+    ...original,
+    id: generateId(), blob: patch.blob, url: URL.createObjectURL(patch.blob),
+    filename: `${base}-copy.${ext}`, mime,
+    width: original.width, height: original.height,
+    timestamp: original.timestamp,
+    gradeSnapshot: patch.gradeSnapshot ? cloneGradeSnapshot(patch.gradeSnapshot) : original.gradeSnapshot,
+    lutName: patch.lutName ?? original.lutName, lutId: patch.lutId ?? original.lutId,
+    stampMode: patch.stampMode ?? original.stampMode,
+    stampDateFormat: patch.stampDateFormat ?? original.stampDateFormat,
+    ev: patch.ev ?? original.ev,
+    captureEv: original.captureEv, isComposite: original.isComposite,
+    camera: original.camera, deviceLabel: original.deviceLabel,
+  }
+  galleryState.items = [copy, ...galleryState.items]
+  const result = await persistItem(copy)
+  if (!result.ok) return copy // Keep the in-memory copy available and report the persistence error.
+  return copy
 }
 
 export function getStorageEstimate(): Promise<StorageUsageEstimate> {

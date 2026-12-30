@@ -1,9 +1,11 @@
+import { untrack } from 'svelte'
 import { getLoadedCatalog } from './lutCatalog'
 import type { LutEntry } from './types'
 
 // Compact thumbnail dimensions: ~2.3x fewer pixels than 144x81, stays sharp in drawer grids
 const THUMB_W = 96
 const THUMB_H = 54
+const DEFAULT_CHUNK_SIZE = 2
 
 let sampleCanvas: HTMLCanvasElement | null = null
 let sampleCtx: CanvasRenderingContext2D | null = null
@@ -130,22 +132,73 @@ export function renderLutThumbUrl(src: Uint8ClampedArray, entry: LutEntry | null
   return paintCanvas.toDataURL('image/jpeg', 0.68)
 }
 
-/**
- * Generates thumbnails in tiny 2-item requestAnimationFrame slices so opening
- * the Film Stocks drawer NEVER stalls the camera feed or animation frame.
- */
-export function scheduleThumbnailBatch(options: {
+export interface ThumbnailBatchOptions {
   video: HTMLVideoElement
   mirror: boolean
   luts: LutEntry[]
-  existing: Record<string, string>
+  /**
+   * Optional plain snapshot of already-generated IDs (Set / array).
+   * Preferred over `existing` so callers never hand over reactive state.
+   */
+  existingIds?: Iterable<string>
+  /** Legacy record input; snapshotted once (untracked) and never read reactively. */
+  existing?: Record<string, string>
+  /** Number of thumbnails rendered per idle slice (default 2). */
+  chunkSize?: number
   onBatch: (updates: Record<string, string>) => void
   onDone?: () => void
   delayMs?: number
-}): () => void {
+}
+
+/**
+ * Generates thumbnails for ALL supplied stocks in small idle/RAF slices so
+ * opening the Film Stocks drawer never stalls the camera feed or UI. No hard
+ * item cap: scrolling/filtering renders every visible stock progressively.
+ */
+export function scheduleThumbnailBatch(options: ThumbnailBatchOptions): () => void {
   let cancelled = false
   let rafId: number | null = null
   let timerId: number | null = null
+  let idleId: number | null = null
+
+  // Snapshot skipped IDs ONCE synchronously into a plain Set. Reading the
+  // legacy `existing` record happens inside untrack() so it never establishes a
+  // reactive dependency that would cancel/reschedule the batch on every update.
+  const skipIds = new Set<string>()
+  if (options.existingIds) {
+    for (const id of options.existingIds) {
+      if (typeof id === 'string' && id) skipIds.add(id)
+    }
+  }
+  if (options.existing) {
+    untrack(() => {
+      const existing = options.existing
+      if (!existing) return
+      for (const key of Object.keys(existing)) {
+        if (existing[key]) skipIds.add(key)
+      }
+    })
+  }
+
+  const chunkSize = Math.max(1, Math.round(options.chunkSize ?? DEFAULT_CHUNK_SIZE))
+
+  const scheduleSlice = (fn: () => void) => {
+    if (cancelled) return
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      idleId = window.requestIdleCallback(
+        () => {
+          idleId = null
+          if (!cancelled) fn()
+        },
+        { timeout: 120 },
+      )
+    } else {
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (!cancelled) fn()
+      })
+    }
+  }
 
   const start = () => {
     if (cancelled) return
@@ -155,41 +208,62 @@ export function scheduleThumbnailBatch(options: {
       return
     }
 
-    const queue: Array<LutEntry | null> = [null, ...options.luts.slice(0, 32)]
-    let cursor = 0
+    // Queue every visible stock with no 32-item cap, deduping ids and skipping
+    // already-generated thumbnails from the snapshot.
+    const queue: Array<LutEntry | null> = []
+    if (!skipIds.has('__raw__')) queue.push(null)
+    const queuedIds = new Set<string>()
+    for (const entry of options.luts) {
+      if (!entry || queuedIds.has(entry.id) || skipIds.has(entry.id)) continue
+      queuedIds.add(entry.id)
+      queue.push(entry)
+    }
 
+    if (queue.length === 0) {
+      options.onDone?.()
+      return
+    }
+
+    let cursor = 0
     const step = () => {
       if (cancelled) return
       const chunk: Record<string, string> = {}
-      const limit = Math.min(cursor + 2, queue.length)
+      const limit = Math.min(cursor + chunkSize, queue.length)
       while (cursor < limit) {
         const entry = queue[cursor++]
         const key = entry?.id ?? '__raw__'
         const url = renderLutThumbUrl(src, entry)
         if (url) chunk[key] = url
       }
-      if (Object.keys(chunk).length > 0) {
+      if (!cancelled && Object.keys(chunk).length > 0) {
         options.onBatch(chunk)
       }
+      if (cancelled) return
       if (cursor < queue.length) {
-        rafId = requestAnimationFrame(step)
+        scheduleSlice(step)
       } else {
         options.onDone?.()
       }
     }
 
-    rafId = requestAnimationFrame(step)
+    scheduleSlice(step)
   }
 
   if (options.delayMs && options.delayMs > 0) {
     timerId = window.setTimeout(start, options.delayMs)
   } else {
-    rafId = requestAnimationFrame(start)
+    scheduleSlice(start)
   }
 
   return () => {
     cancelled = true
     if (timerId !== null) window.clearTimeout(timerId)
     if (rafId !== null) cancelAnimationFrame(rafId)
+    if (idleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(idleId)
+    }
+    timerId = null
+    rafId = null
+    idleId = null
   }
 }

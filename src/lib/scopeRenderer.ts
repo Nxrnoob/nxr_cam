@@ -10,8 +10,13 @@ const BINS = 256
 const BG_COLOR = '#080809'
 const TICK_COLOR = 'rgba(255, 255, 255, 0.14)'
 const GRATICULE_COLOR = 'rgba(255, 255, 255, 0.22)'
-const LABEL_COLOR = 'rgba(235, 235, 240, 0.5)'
+const LABEL_COLOR = 'rgba(235, 235, 240, 0.56)'
+const MODE_LABEL_COLOR = 'rgba(235, 235, 240, 0.42)'
+const MODE_FONT = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace'
 const CLIP_COLOR = '#ff3b30'
+const BORDER_BAND_Y = Math.max(1, Math.round(SAMPLE_H * 0.14))
+const BORDER_BAND_X = Math.max(1, Math.round(SAMPLE_W * 0.14))
+const DARK_REBATE_MAX = 14
 
 /**
  * Lightweight Canvas2D exposure scope renderer designed for zero GPU stalls on mobile.
@@ -99,16 +104,33 @@ export class ScopeRenderer {
     histG.fill(0)
     histB.fill(0)
 
-    for (let i = 0; i < pixels.length; i += 4) {
-      const r = pixels[i]
-      const g = pixels[i + 1]
-      const b = pixels[i + 2]
-      // Fast integer Rec.709 luminance (54 + 183 + 19 = 256)
-      const y = (54 * r + 183 * g + 19 * b) >> 8
-      histR[r]++
-      histG[g]++
-      histB[b]++
-      histL[y]++
+    // Skip near-black pixels in the outer border/rebate band (35mm sprockets,
+    // letterbox bars, sprocket holes) so they don't pile a huge spike into bin 0
+    // and jam the interior histogram scaling.
+    for (let y = 0; y < SAMPLE_H; y++) {
+      const inYBand = y < BORDER_BAND_Y || y >= SAMPLE_H - BORDER_BAND_Y
+      const rowOffset = y * SAMPLE_W * 4
+      for (let x = 0; x < SAMPLE_W; x++) {
+        const inXBand = x < BORDER_BAND_X || x >= SAMPLE_W - BORDER_BAND_X
+        const i = rowOffset + x * 4
+        const r = pixels[i]
+        const g = pixels[i + 1]
+        const b = pixels[i + 2]
+        if (
+          (inYBand || inXBand) &&
+          r <= DARK_REBATE_MAX &&
+          g <= DARK_REBATE_MAX &&
+          b <= DARK_REBATE_MAX
+        ) {
+          continue
+        }
+        // Fast integer Rec.709 luminance (54 + 183 + 19 = 256)
+        const yLuma = (54 * r + 183 * g + 19 * b) >> 8
+        histR[r]++
+        histG[g]++
+        histB[b]++
+        histL[yLuma]++
+      }
     }
 
     // Normalize against interior bins (1..254) so tiny clipped speculars don't flatten midtones
@@ -159,6 +181,8 @@ export class ScopeRenderer {
       // Top indicator dot so even single-pixel clipping is unmissable
       ctx.fillRect(w - pipW - 1, 1, pipW + 1, 3)
     }
+
+    this.drawModeLabel(ctx, w, h, 'HIST')
   }
 
   private drawHistArea(
@@ -226,7 +250,8 @@ export class ScopeRenderer {
       for (let x = 0; x < SAMPLE_W; x++) {
         const idx = rowOffset + x * 4
         const luma = (54 * pixels[idx] + 183 * pixels[idx + 1] + 19 * pixels[idx + 2]) >> 8
-        const plotY = maxRow - ((luma * maxRow) >> 8)
+        // 255 must land on row 0 (top), 0 on row maxRow (bottom)
+        const plotY = maxRow - Math.round((luma * maxRow) / 255)
         const cell = plotY * SAMPLE_W + x
         const count = ++wave[cell]
         if (count > maxDensity) maxDensity = count
@@ -258,6 +283,7 @@ export class ScopeRenderer {
     ctx.drawImage(this.plotCanvas, 0, 0, w, h)
 
     this.drawIreGraticules(ctx, w, h)
+    this.drawModeLabel(ctx, w, h, 'WAVE')
   }
 
   private renderParade(
@@ -286,9 +312,9 @@ export class ScopeRenderer {
         const idx = rowOffset + x * 4
         const bx = Math.min(PARADE_BAND_W - 1, Math.floor((x * PARADE_BAND_W) / SAMPLE_W))
 
-        const rY = maxRow - ((pixels[idx] * maxRow) >> 8)
-        const gY = maxRow - ((pixels[idx + 1] * maxRow) >> 8)
-        const bY = maxRow - ((pixels[idx + 2] * maxRow) >> 8)
+        const rY = maxRow - Math.round((pixels[idx] * maxRow) / 255)
+        const gY = maxRow - Math.round((pixels[idx + 1] * maxRow) / 255)
+        const bY = maxRow - Math.round((pixels[idx + 2] * maxRow) / 255)
 
         const cR = ++waveR[rY * PARADE_BAND_W + bx]
         const cG = ++waveG[gY * PARADE_BAND_W + bx]
@@ -358,22 +384,39 @@ export class ScopeRenderer {
     this.drawIreGraticules(ctx, w, h)
 
     // Crisp channel tags
-    ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace'
+    ctx.font = MODE_FONT
     ctx.textBaseline = 'top'
     ctx.textAlign = 'left'
-    ctx.fillStyle = 'rgba(255, 110, 100, 0.78)'
+    ctx.fillStyle = 'rgba(255, 110, 100, 0.82)'
     ctx.fillText('R', 4, 2)
-    ctx.fillStyle = 'rgba(100, 236, 148, 0.78)'
+    ctx.fillStyle = 'rgba(100, 236, 148, 0.82)'
     ctx.fillText('G', Math.round(w / 3) + 5, 2)
-    ctx.fillStyle = 'rgba(116, 174, 255, 0.78)'
+    ctx.fillStyle = 'rgba(116, 174, 255, 0.82)'
     ctx.fillText('B', Math.round((w * 2) / 3) + 5, 2)
+
+    this.drawModeLabel(ctx, w, h, 'PARADE')
+  }
+
+  private drawModeLabel(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    label: string,
+  ): void {
+    ctx.save()
+    ctx.font = MODE_FONT
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'bottom'
+    ctx.fillStyle = MODE_LABEL_COLOR
+    ctx.fillText(label, 4, h - 3)
+    ctx.restore()
   }
 
   private drawIreGraticules(ctx: CanvasRenderingContext2D, w: number, h: number): void {
     ctx.strokeStyle = GRATICULE_COLOR
     ctx.lineWidth = 1
     ctx.setLineDash([2, 3])
-    ctx.font = '500 8px ui-monospace, SFMono-Regular, Menlo, monospace'
+    ctx.font = MODE_FONT
     ctx.fillStyle = LABEL_COLOR
     ctx.textAlign = 'right'
 

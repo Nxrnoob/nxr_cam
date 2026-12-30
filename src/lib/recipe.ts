@@ -1,3 +1,6 @@
+import { DEFAULT_GRADE, DEFAULT_QUALITY } from './types'
+import type { CaptureFormat, GradeParams, QualityParams } from './types'
+
 export type RecipeStampMode =
   | 'off'
   | 'date'
@@ -54,10 +57,73 @@ const VALID_STAMP_MODES = new Set<RecipeStampMode>([
 
 const VALID_DATE_FORMATS = new Set<RecipeStampDateFormat>(['ymd', 'dmy', 'iso'])
 
+const VALID_CAPTURE_FORMATS = new Set<CaptureFormat>(['image/jpeg', 'image/png', 'image/webp'])
+
+function asRecord(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {}
+}
+
 function clampNum(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   const clamped = Math.max(min, Math.min(max, value))
   return Math.round(clamped * 1000) / 1000
+}
+
+/**
+ * Strictly validates persisted/localStorage grade settings: finite-number
+ * checks, clamps, and boolean guards with safe defaults for every field.
+ */
+export function sanitizeGradeParams(raw: unknown): GradeParams {
+  const g = asRecord(raw)
+  const lutId =
+    g.lutId === null || g.lutId === undefined ? null : sanitizeString(g.lutId, 128)
+  return {
+    lutId,
+    lutIntensity: clampNum(g.lutIntensity, 0, 1.5, DEFAULT_GRADE.lutIntensity),
+    exposure: clampNum(g.exposure, -2, 2, DEFAULT_GRADE.exposure),
+    contrast: clampNum(g.contrast, -0.5, 0.5, DEFAULT_GRADE.contrast),
+    shadows: clampNum(g.shadows, -0.25, 0.25, DEFAULT_GRADE.shadows),
+    highlights: clampNum(g.highlights, -0.5, 0.5, DEFAULT_GRADE.highlights),
+    saturation: clampNum(g.saturation, -1, 1, DEFAULT_GRADE.saturation),
+    temperature: clampNum(g.temperature, -1, 1, DEFAULT_GRADE.temperature),
+    tint: clampNum(g.tint, -1, 1, DEFAULT_GRADE.tint),
+    grain: clampNum(g.grain, 0, 1, DEFAULT_GRADE.grain),
+    grainSize: clampNum(g.grainSize, 0.5, 3.0, DEFAULT_GRADE.grainSize),
+    halation: clampNum(g.halation, 0, 1, DEFAULT_GRADE.halation),
+    vignette: clampNum(g.vignette, 0, 1, DEFAULT_GRADE.vignette),
+    gateWeave: clampNum(g.gateWeave, 0, 1, DEFAULT_GRADE.gateWeave ?? 0),
+    vhsEffect: typeof g.vhsEffect === 'boolean' ? g.vhsEffect : DEFAULT_GRADE.vhsEffect,
+  }
+}
+
+/**
+ * Strictly validates persisted/localStorage quality settings: finite-number
+ * checks, clamps, enum guards for captureFormat, and boolean checks.
+ */
+export function sanitizeQualityParams(raw: unknown): QualityParams {
+  const q = asRecord(raw)
+  const captureFormat: CaptureFormat =
+    typeof q.captureFormat === 'string' &&
+    VALID_CAPTURE_FORMATS.has(q.captureFormat as CaptureFormat)
+      ? (q.captureFormat as CaptureFormat)
+      : DEFAULT_QUALITY.captureFormat
+  return {
+    denoise: clampNum(q.denoise, 0, 1, DEFAULT_QUALITY.denoise),
+    sharpness: clampNum(q.sharpness, 0, 1, DEFAULT_QUALITY.sharpness),
+    burstEnabled:
+      typeof q.burstEnabled === 'boolean' ? q.burstEnabled : DEFAULT_QUALITY.burstEnabled,
+    burstFrames: Math.round(
+      clampNum(q.burstFrames, 4, 12, DEFAULT_QUALITY.burstFrames),
+    ),
+    captureFormat,
+    captureQuality: clampNum(q.captureQuality, 0.5, 1, DEFAULT_QUALITY.captureQuality),
+    mirrorPreview:
+      typeof q.mirrorPreview === 'boolean' ? q.mirrorPreview : DEFAULT_QUALITY.mirrorPreview,
+    mirrorCapture:
+      typeof q.mirrorCapture === 'boolean' ? q.mirrorCapture : DEFAULT_QUALITY.mirrorCapture,
+  }
 }
 
 function sanitizeString(value: unknown, maxLen: number): string | null {
@@ -94,23 +160,11 @@ function sanitizeGrade(raw: unknown, fallbackLutId: string | null): RecipeGrade 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const g = raw as Record<string, unknown>
   const lutId = g.lutId === null ? null : (sanitizeString(g.lutId, 128) ?? fallbackLutId)
-
+  const safe = sanitizeGradeParams(raw)
   return {
+    ...safe,
     lutId,
-    lutIntensity: clampNum(g.lutIntensity, 0, 1.5, 1.0),
-    exposure: clampNum(g.exposure, -2, 2, 0),
-    contrast: clampNum(g.contrast, -0.5, 0.5, 0),
-    shadows: clampNum(g.shadows, -0.25, 0.25, 0),
-    highlights: clampNum(g.highlights, -0.5, 0.5, 0),
-    saturation: clampNum(g.saturation, -1, 1, 0),
-    temperature: clampNum(g.temperature, -1, 1, 0),
-    tint: clampNum(g.tint, -1, 1, 0),
-    grain: clampNum(g.grain, 0, 1, 0),
-    grainSize: clampNum(g.grainSize, 0.5, 3.0, 1.25),
-    halation: clampNum(g.halation, 0, 1, 0),
-    vignette: clampNum(g.vignette, 0, 1, 0),
-    vhsEffect: typeof g.vhsEffect === 'boolean' ? g.vhsEffect : false,
-    gateWeave: clampNum(g.gateWeave, 0, 1, 0),
+    gateWeave: safe.gateWeave ?? 0,
   }
 }
 

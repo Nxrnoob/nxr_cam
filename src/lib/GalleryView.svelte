@@ -4,7 +4,9 @@
     getGalleryItems,
     removeGalleryItem,
     clearGallery,
-    updateGalleryItem,
+    getRawUrl,
+    saveRegradedCopy,
+    galleryState,
     ensureRawUrl,
     getStorageEstimate,
     type GalleryItem,
@@ -15,6 +17,8 @@
   import RangeSlider from './RangeSlider.svelte'
   import {
     DEFAULT_GRADE,
+    GRADE_LABELS,
+    STAMP_LABELS,
     type GradeParams,
     type LutEntry,
     type StampDateFormat,
@@ -22,14 +26,14 @@
   } from './types'
 
   const STAMP_OPTIONS: Array<{ value: StampMode; label: string }> = [
-    { value: 'off', label: 'Off' },
-    { value: 'date', label: 'Date' },
-    { value: 'datetime', label: 'Time' },
-    { value: 'timecode', label: 'TC' },
-    { value: 'camcorder', label: 'Cam' },
-    { value: 'vhs', label: 'VHS' },
-    { value: 'filmframe', label: 'Film' },
-    { value: 'cine', label: 'Cine' },
+    { value: 'off', label: STAMP_LABELS.off },
+    { value: 'date', label: STAMP_LABELS.date },
+    { value: 'datetime', label: STAMP_LABELS.datetime },
+    { value: 'timecode', label: STAMP_LABELS.timecode },
+    { value: 'camcorder', label: STAMP_LABELS.camcorder },
+    { value: 'vhs', label: STAMP_LABELS.vhs },
+    { value: 'filmframe', label: STAMP_LABELS.filmframe },
+    { value: 'cine', label: STAMP_LABELS.cine },
   ]
 
   const DATE_FORMAT_OPTIONS: Array<{ value: StampDateFormat; label: string }> = [
@@ -44,11 +48,17 @@
     initialId = null,
     luts = [],
     onRegrade,
+    onPreviewRegrade,
+    disabled = false,
+    isRecording = false,
   }: {
     open: boolean
     onClose: () => void
     initialId?: string | null
     luts?: LutEntry[]
+    disabled?: boolean
+    isRecording?: boolean
+    onPreviewRegrade?: (item: GalleryItem, grade: GradeParams, stamp: StampMode) => Promise<string | null>
     onRegrade?: (
       item: GalleryItem,
       opts: {
@@ -71,23 +81,47 @@
   // Non-destructive darkroom re-grade draft state
   let regrading = $state(false)
   let savingPrint = $state(false)
+  let deleteConfirm = $state(false)
+  let moreOpen = $state(false)
+  let previewUrl = $state<string | null>(null)
+  let previewVersion = 0
   let draftGrade: GradeParams = $state({ ...DEFAULT_GRADE })
   let draftStampMode: StampMode = $state('off')
   let draftDateFormat: StampDateFormat = $state('ymd')
 
   let overlayEl: HTMLDivElement | null = $state(null)
   let closeBtnEl: HTMLButtonElement | null = $state(null)
-  let backBtnEl: HTMLButtonElement | null = $state(null)
   let regradeSelectEl: HTMLSelectElement | null = $state(null)
   let prevFocus: HTMLElement | null = null
   let wasOpen = false
 
   const items = $derived(getGalleryItems())
   const selected = $derived(selectedId ? (items.find((i) => i.id === selectedId) ?? null) : null)
-  const rawPreviewUrl = $derived(regrading && selected ? (ensureRawUrl(selected) ?? selected.url) : null)
+  const rawPreviewUrl = $derived(regrading && selected ? (getRawUrl(selected) ?? selected.url) : null)
   const hasSelectedLutInList = $derived(
     !draftGrade.lutId || luts.some((entry) => entry.id === draftGrade.lutId)
   )
+
+  $effect(() => {
+    const item = selected
+    const grade = { ...draftGrade }
+    const stamp = draftStampMode
+    if (!regrading || !item || !onPreviewRegrade || disabled || isRecording) {
+      previewVersion++
+      if (previewUrl?.startsWith('blob:')) URL.revokeObjectURL(previewUrl)
+      previewUrl = null
+      return
+    }
+    const version = ++previewVersion
+    void onPreviewRegrade(item, grade, stamp).then((url) => {
+      if (version !== previewVersion || !regrading) {
+        if (url?.startsWith('blob:')) URL.revokeObjectURL(url)
+        return
+      }
+      if (previewUrl?.startsWith('blob:')) URL.revokeObjectURL(previewUrl)
+      previewUrl = url
+    }).catch(() => {})
+  })
 
   function showStatus(msg: string, isError = false) {
     statusMessage = msg
@@ -151,7 +185,7 @@
       void refreshStorageEstimate()
       if (initialId && getGalleryItems().some((i) => i.id === initialId)) {
         selectedId = initialId
-        void tick().then(() => backBtnEl?.focus())
+        void tick().then(() => closeBtnEl?.focus())
       } else {
         selectedId = null
         void tick().then(() => closeBtnEl?.focus())
@@ -159,6 +193,8 @@
     } else if (!isOpen && wasOpen) {
       selectedId = null
       regrading = false
+      if (previewUrl?.startsWith('blob:')) URL.revokeObjectURL(previewUrl)
+      previewUrl = null
       savingPrint = false
       confirmClear = false
       statusMessage = ''
@@ -178,7 +214,7 @@
   function openItem(item: GalleryItem) {
     selectedId = item.id
     regrading = false
-    void tick().then(() => backBtnEl?.focus())
+    void tick().then(() => closeBtnEl?.focus())
   }
 
   function closeItem() {
@@ -188,7 +224,8 @@
   }
 
   function deleteItem(id: string) {
-    removeGalleryItem(id)
+    void removeGalleryItem(id)
+    deleteConfirm = false
     if (selectedId === id) {
       regrading = false
       selectedId = null
@@ -203,7 +240,7 @@
       setTimeout(() => { confirmClear = false }, 3000)
       return
     }
-    clearGallery()
+    void clearGallery()
     regrading = false
     selectedId = null
     confirmClear = false
@@ -225,6 +262,8 @@
     const outcome = await saveBlobToDisk(item.blob, item.filename, item.url)
     if (outcome === 'folder') {
       showStatus(`Saved to ${getSaveFolderName() ?? 'folder'}`)
+    } else if (outcome === 'download') {
+      showStatus('Download started')
     } else if (outcome === 'error') {
       showStatus('Save failed', true)
     }
@@ -280,13 +319,11 @@
 
   async function shareItem(item: GalleryItem) {
     const outcome = await shareMediaFile(item.blob, item.filename, item.mime)
-    if (outcome === 'unsupported') {
-      showStatus('Sharing unavailable — use Download', true)
-    }
+    showStatus(outcome === 'shared' ? 'Shared' : outcome === 'canceled' ? 'Share canceled' : outcome === 'failed' ? 'Share failed' : 'Sharing unavailable — use Download', outcome === 'failed' || outcome === 'unsupported')
   }
 
   function openRegrade(item: GalleryItem) {
-    if (!item.rawBlob) return
+    if (!item.rawBlob || disabled || isRecording) return
     if (regrading) {
       closeRegrade()
       return
@@ -301,7 +338,9 @@
 
   function closeRegrade() {
     regrading = false
-    void tick().then(() => backBtnEl?.focus())
+    if (previewUrl?.startsWith('blob:')) URL.revokeObjectURL(previewUrl)
+    previewUrl = null
+    void tick().then(() => closeBtnEl?.focus())
   }
 
   function resetDraft() {
@@ -334,7 +373,7 @@
         showStatus('Re-grade failed', true)
         return
       }
-      updateGalleryItem(selected.id, {
+      const copy = await saveRegradedCopy(selected.id, {
         blob: result.blob,
         width: result.width,
         height: result.height,
@@ -345,10 +384,11 @@
         stampDateFormat: draftDateFormat,
         ev: plainGrade.exposure,
       })
+      if (!copy) { showStatus('Could not save copy', true); return }
       regrading = false
-      showStatus('Print saved')
+      showStatus(galleryState.lastStorageError ? 'Copy created; browser storage failed' : 'Copy saved')
       void refreshStorageEstimate()
-      void tick().then(() => backBtnEl?.focus())
+      void tick().then(() => closeBtnEl?.focus())
     } catch {
       showStatus('Re-grade failed', true)
     } finally {
@@ -369,6 +409,12 @@
         onClose()
         e.preventDefault()
       }
+      return
+    }
+    if (selected && !regrading && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && items.length > 1) {
+      const index = items.findIndex((item) => item.id === selected.id)
+      selectedId = items[(index + (e.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length].id
+      e.preventDefault()
       return
     }
     if (e.key === 'Tab' && overlayEl) {
@@ -414,7 +460,7 @@
   }
 
   function formatStampLabel(mode: StampMode) {
-    return STAMP_OPTIONS.find((opt) => opt.value === mode)?.label.toUpperCase() ?? mode.toUpperCase()
+    return STAMP_LABELS[mode]
   }
 </script>
 
@@ -467,6 +513,9 @@
         {statusMessage}
       </div>
     {/if}
+    {#if galleryState.lastStorageError}
+      <div class="gal-storage-error" role="status">Storage: {galleryState.lastStorageError}</div>
+    {/if}
 
     {#if selected}
       <div class="gal-preview">
@@ -474,11 +523,13 @@
           <div class="gal-media">
             {#if selected.type === 'photo'}
               <img
-                src={rawPreviewUrl ?? selected.url}
-                alt={regrading ? `${selected.filename} raw negative` : selected.filename}
+                src={regrading ? (previewUrl ?? rawPreviewUrl ?? selected.url) : selected.url}
+                alt={regrading ? `${selected.filename} re-grade preview` : selected.filename}
               />
               {#if regrading}
-                <span class="gal-neg-badge">RAW NEG</span>
+                <span class="gal-neg-badge">ORIGINAL</span>
+                {#if !onPreviewRegrade}<span class="rg-hint">Live preview unavailable</span>{/if}
+                {#if disabled || isRecording}<span class="rg-hint">Re-Grade unavailable while recording</span>{/if}
               {/if}
             {:else}
               <!-- svelte-ignore a11y_media_has_caption -->
@@ -495,7 +546,7 @@
 
               <div class="rg-scroll">
                 <label class="rg-field">
-                  <span class="rg-label">Film Stock</span>
+                  <span class="rg-label">Film stock</span>
                   <select
                     bind:this={regradeSelectEl}
                     class="rg-select"
@@ -505,7 +556,7 @@
                       draftGrade.lutId = val === '' ? null : val
                     }}
                   >
-                    <option value="">Raw</option>
+                    <option value="">Original</option>
                     {#if !hasSelectedLutInList && draftGrade.lutId}
                       <option value={draftGrade.lutId}>
                         {selected.lutName ?? draftGrade.lutId}
@@ -519,7 +570,7 @@
 
                 <div class="rg-sliders">
                   <RangeSlider
-                    label="Exposure"
+                    label={GRADE_LABELS.exposure}
                     bind:value={draftGrade.exposure}
                     min={-2}
                     max={2}
@@ -527,6 +578,8 @@
                     bipolar={true}
                     formatValue={formatEvSlider}
                   />
+                  <RangeSlider label={GRADE_LABELS.shadows} bind:value={draftGrade.shadows} min={-0.25} max={0.25} step={0.01} bipolar formatValue={formatSignedPct} />
+                  <RangeSlider label={GRADE_LABELS.highlights} bind:value={draftGrade.highlights} min={-0.5} max={0.5} step={0.02} bipolar formatValue={formatSignedPct} />
                   <RangeSlider
                     label="Contrast"
                     bind:value={draftGrade.contrast}
@@ -546,7 +599,7 @@
                     formatValue={formatSignedPct}
                   />
                   <RangeSlider
-                    label="Temperature"
+                    label={GRADE_LABELS.temperature}
                     bind:value={draftGrade.temperature}
                     min={-1}
                     max={1}
@@ -554,6 +607,7 @@
                     bipolar={true}
                     formatValue={formatSignedPct}
                   />
+                  <RangeSlider label={GRADE_LABELS.grainSize} bind:value={draftGrade.grainSize} min={0.5} max={3} step={0.05} formatValue={(v) => `${v.toFixed(2)} px`} />
                   <RangeSlider
                     label="Tint"
                     bind:value={draftGrade.tint}
@@ -588,15 +642,16 @@
                     formatValue={formatPct}
                   />
                   <RangeSlider
-                    label="LUT Intensity"
+                    label={GRADE_LABELS.lutIntensity}
                     bind:value={draftGrade.lutIntensity}
                     min={0}
                     max={1.5}
                     step={0.02}
                     formatValue={formatPct}
                   />
+                  <RangeSlider label={GRADE_LABELS.vhsEffect} value={draftGrade.vhsEffect ? 1 : 0} min={0} max={1} step={1} formatValue={(v) => v ? 'On' : 'Off'} onChange={(v) => { draftGrade.vhsEffect = v >= 0.5 }} />
                   <RangeSlider
-                    label="Gate Weave"
+                    label={GRADE_LABELS.gateWeave}
                     value={draftGrade.gateWeave ?? 0}
                     min={0}
                     max={1}
@@ -621,14 +676,14 @@
                           draftStampMode = opt.value
                         }}
                       >
-                        {opt.label}
+                        {STAMP_LABELS[opt.value]}
                       </button>
                     {/each}
                   </div>
                 </div>
 
                 <div class="rg-group">
-                  <span class="rg-label">Date Format</span>
+                  <span class="rg-label">Date format</span>
                   <div class="rg-chips" role="group" aria-label="Date format">
                     {#each DATE_FORMAT_OPTIONS as opt (opt.value)}
                       <button
@@ -655,63 +710,60 @@
                   class="gal-btn solid"
                   type="button"
                   onclick={handleSavePrint}
-                  disabled={!onRegrade || savingPrint}
+                  disabled={!onRegrade || savingPrint || disabled || isRecording}
                   aria-busy={savingPrint}
                 >
-                  {savingPrint ? 'Saving…' : 'Save Print'}
+                  {savingPrint ? 'Saving…' : 'Save Copy'}
                 </button>
               </div>
             </aside>
           {/if}
         </div>
 
+        {#if !regrading}
         <div class="gal-meta" aria-label="Capture metadata">
-          <span class="gal-pill">{selected.lutName ?? 'Raw'}</span>
+          <span>{selected.lutName ?? 'Original'}</span>
           {#if typeof selected.ev === 'number' && Number.isFinite(selected.ev)}
-            <span class="gal-pill mono">{formatEv(selected.ev)}</span>
+            <span>{formatEv(selected.ev)}</span>
           {/if}
           {#if selected.stampMode && selected.stampMode !== 'off'}
-            <span class="gal-pill mono">{formatStampLabel(selected.stampMode)}</span>
+            <span>{formatStampLabel(selected.stampMode)}</span>
           {/if}
           {#if selected.width && selected.height}
-            <span class="gal-pill mono">{selected.width}×{selected.height}</span>
+            <span>{selected.width}×{selected.height}</span>
           {/if}
-          {#if selected.deviceLabel}
-            <span class="gal-pill device">{selected.deviceLabel}</span>
-          {/if}
-          {#if selected.burstFrames}
-            <span class="gal-pill mono">{selected.burstFrames}f</span>
-          {/if}
-          <span class="gal-pill mono">{formatTime(selected.timestamp)}</span>
+          <span>{formatTime(selected.timestamp)}</span>
         </div>
 
         <div class="gal-actions">
-          <button bind:this={backBtnEl} class="gal-btn" type="button" onclick={closeItem}>Back</button>
-          {#if selected.type === 'photo' && selected.rawBlob}
+          {#if selected.type === 'photo'}
             <button
               class="gal-btn"
               class:active={regrading}
               type="button"
               onclick={() => openRegrade(selected!)}
+              disabled={!selected.rawBlob || disabled || isRecording}
               aria-pressed={regrading}
+              title={!selected.rawBlob ? 'No original saved for this shot' : undefined}
             >
               Re-Grade
             </button>
+            {#if !selected.rawBlob}<span class="rg-availability">No original saved for this shot</span>{/if}
+            {#if isRecording || disabled}<span class="rg-availability">Re-Grade is unavailable while recording</span>{/if}
           {/if}
-          <button
-            class="gal-btn"
-            type="button"
-            onclick={() => downloadSidecar(selected!)}
-            aria-label="Download JSON metadata sidecar"
-          >
-            JSON
-          </button>
-          <button class="gal-btn danger" type="button" onclick={() => deleteItem(selected!.id)}>Delete</button>
+          <button class="gal-btn danger" type="button" onclick={() => deleteConfirm ? deleteItem(selected!.id) : (deleteConfirm = true)}>{deleteConfirm ? 'Confirm delete' : 'Delete'}</button>
           <button class="gal-btn solid" type="button" onclick={() => downloadItem(selected!)}>Download</button>
           {#if typeof navigator.share === 'function'}
             <button class="gal-btn" type="button" onclick={() => shareItem(selected!)}>Share</button>
           {/if}
+          {#if items.length > 1}
+            <button class="gal-btn" type="button" onclick={() => { const i = items.findIndex((v) => v.id === selected!.id); selectedId = items[(i - 1 + items.length) % items.length].id }} aria-label="Previous capture">‹ Prev</button>
+            <button class="gal-btn" type="button" onclick={() => { const i = items.findIndex((v) => v.id === selected!.id); selectedId = items[(i + 1) % items.length].id }} aria-label="Next capture">Next ›</button>
+          {/if}
+          <button class="gal-btn" type="button" aria-expanded={moreOpen} onclick={() => moreOpen = !moreOpen}>More</button>
+          {#if moreOpen}<button class="gal-btn" type="button" onclick={() => downloadSidecar(selected!)}>JSON sidecar</button>{/if}
         </div>
+        {/if}
       </div>
     {:else}
       <div class="gal-grid">
@@ -735,7 +787,7 @@
                 <span class="gal-tag right">Video</span>
               {/if}
               {#if item.rawBlob}
-                <span class="gal-tag top-left">RAW</span>
+                <span class="gal-tag top-left">ORIGINAL</span>
               {/if}
               {#if item.lutName && item.lutName !== 'Raw'}
                 <span class="gal-tag left">{item.lutName}</span>
@@ -756,7 +808,11 @@
     background: var(--ground);
     display: flex;
     flex-direction: column;
+    animation: gal-enter 180ms ease-out both;
   }
+
+  @keyframes gal-enter { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: translateY(0) } }
+  @media (prefers-reduced-motion: reduce) { .gal-overlay { animation: none; } }
 
   .gal-bar {
     display: flex;
@@ -834,6 +890,15 @@
   .gal-status.error {
     color: var(--signal-text);
     border-bottom-color: var(--signal-border);
+  }
+
+  .gal-storage-error {
+    padding: 7px 16px;
+    color: var(--signal-text);
+    background: var(--surface);
+    border-bottom: 1px solid var(--signal-border);
+    font-size: 12px;
+    flex-shrink: 0;
   }
 
   .gal-btn {
@@ -994,7 +1059,7 @@
     top: 28px;
     left: 28px;
     padding: 3px 7px;
-    border: 1px solid var(--rule-strong);
+    border: 1px solid var(--amber);
     background: var(--surface-scrim);
     font-family: var(--font-mono);
     font-size: 10px;
@@ -1053,12 +1118,12 @@
   }
 
   .rg-label {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    font-size: 12px;
     color: var(--muted);
   }
+
+  .rg-hint { position: absolute; top: 52px; left: 28px; color: var(--muted); font-size: 11px; background: var(--surface-scrim); padding: 4px 7px; }
+  .rg-availability { align-self: center; color: var(--muted); font-size: 11px; }
 
   .rg-select {
     width: 100%;
@@ -1118,34 +1183,15 @@
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 6px;
+    gap: 0;
     padding: 8px max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
     border-top: 1px solid var(--rule);
     background: var(--ground);
     flex-shrink: 0;
   }
 
-  .gal-pill {
-    padding: 3px 8px;
-    border: 1px solid var(--rule);
-    background: var(--surface);
-    font-size: 11px;
-    color: var(--ink-2);
-    line-height: 1.25;
-  }
-
-  .gal-pill.mono {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .gal-pill.device {
-    max-width: 220px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+  .gal-meta span { color: var(--ink-2); font-size: 11px; }
+  .gal-meta span + span::before { content: ' · '; color: var(--muted); white-space: pre; }
 
   .gal-actions {
     display: flex;
