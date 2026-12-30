@@ -1,5 +1,5 @@
 import { getLutRgbaData } from './lutCatalog'
-import type { CaptureFormat, GradeParams, LutEntry, QualityParams } from './types'
+import type { AssistMode, CaptureFormat, DoubleBlend, GradeParams, LutEntry, QualityParams } from './types'
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -202,8 +202,108 @@ void main() {
 }
 `
 
+// Simple un-graded raw passthrough blit (top-at-t=0 -> flipped screen UV once at output)
+const RAW_BLIT_FRAG_SRC = `#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_image;
+uniform int u_mirror;
+uniform highp float u_zoom;
+
+void main() {
+  highp vec2 screenUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  highp vec2 uv = u_mirror == 1 ? vec2(1.0 - v_uv.x, screenUv.y) : screenUv;
+  uv = clamp((uv - 0.5) / max(u_zoom, 1.0) + 0.5, 0.0, 1.0);
+  fragColor = vec4(texture(u_image, uv).rgb, 1.0);
+}
+`
+
+// Optical double-exposure linear-light blend (mode -1 copies u_curr into ref FBO)
+const DOUBLE_BLEND_FRAG_SRC = `#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_curr;
+uniform sampler2D u_ref;
+uniform int u_mode; // -1 = copy curr, 0 = screen, 1 = add, 2 = multiply
+uniform mediump float u_mix;
+
+vec3 srgbToLinear(vec3 c) {
+  return vec3(
+    c.r <= 0.04045 ? c.r / 12.92 : pow((c.r + 0.055) / 1.055, 2.4),
+    c.g <= 0.04045 ? c.g / 12.92 : pow((c.g + 0.055) / 1.055, 2.4),
+    c.b <= 0.04045 ? c.b / 12.92 : pow((c.b + 0.055) / 1.055, 2.4)
+  );
+}
+
+vec3 linearToSrgb(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+  return vec3(
+    c.r <= 0.0031308 ? c.r * 12.92 : 1.055 * pow(c.r, 1.0 / 2.4) - 0.055,
+    c.g <= 0.0031308 ? c.g * 12.92 : 1.055 * pow(c.g, 1.0 / 2.4) - 0.055,
+    c.b <= 0.0031308 ? c.b * 12.92 : 1.055 * pow(c.b, 1.0 / 2.4) - 0.055
+  );
+}
+
+void main() {
+  vec3 curr = clamp(texture(u_curr, v_uv).rgb, 0.0, 1.0);
+  if (u_mode < 0) {
+    fragColor = vec4(curr, 1.0);
+    return;
+  }
+
+  vec3 currLin = srgbToLinear(curr);
+  vec3 refLin = srgbToLinear(clamp(texture(u_ref, v_uv).rgb, 0.0, 1.0));
+  vec3 blended;
+  if (u_mode == 1) {
+    blended = min(currLin + refLin, vec3(1.0));
+  } else if (u_mode == 2) {
+    blended = currLin * refLin;
+  } else {
+    blended = 1.0 - (1.0 - currLin) * (1.0 - refLin);
+  }
+  fragColor = vec4(linearToSrgb(mix(currLin, blended, clamp(u_mix, 0.0, 1.0))), 1.0);
+}
+`
+
+// Live ND shutter-drag running average (no motion rejection so water/light trails stay silky)
+const ND_ACCUM_FRAG_SRC = `#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_curr;
+uniform sampler2D u_accum;
+uniform float u_frameCount; // 0 for first frame, 1..N after
+uniform int u_useLinear;    // 1 for RGBA16F linear buffer, 0 for RGBA8 sRGB fallback
+
+vec3 srgbToLinear(vec3 c) {
+  return vec3(
+    c.r <= 0.04045 ? c.r / 12.92 : pow((c.r + 0.055) / 1.055, 2.4),
+    c.g <= 0.04045 ? c.g / 12.92 : pow((c.g + 0.055) / 1.055, 2.4),
+    c.b <= 0.04045 ? c.b / 12.92 : pow((c.b + 0.055) / 1.055, 2.4)
+  );
+}
+
+void main() {
+  vec3 currRaw = clamp(texture(u_curr, v_uv).rgb, 0.0, 1.0);
+  vec3 curr = u_useLinear == 1 ? srgbToLinear(currRaw) : currRaw;
+  if (u_frameCount < 0.5) {
+    fragColor = vec4(curr, 1.0);
+    return;
+  }
+  vec3 prev = texture(u_accum, v_uv).rgb;
+  float nextCount = u_frameCount + 1.0;
+  fragColor = vec4((prev * u_frameCount + curr) / nextCount, 1.0);
+}
+`
+
 // Pass 3: Single-pass pre-LUT linear WB/exposure + 4-tap tetrahedral 3D LUT +
-// subtractive CMY film saturation + quarter-res halation + organic grain + VHS physics + stamp.
+// subtractive CMY film saturation + quarter-res halation + emissive quartz LED burn-in +
+// tileable silver-halide dye-cloud grain + gate weave + VHS physics + cinema assists + stamp.
 // Flips Y inside UV math once at screen output (zero UNPACK_FLIP_Y_WEBGL!).
 const GRADE_FRAG_SRC = `#version 300 es
 precision mediump float;
@@ -217,9 +317,11 @@ uniform sampler2D u_raw;          // raw camera frame for split compare (top-at-
 uniform sampler3D u_lut;          // native 3D LUT texture (x=R, y=G, z=B)
 uniform sampler2D u_stamp;        // optional burn-in overlay canvas (top-at-t=0)
 uniform sampler2D u_halationTex;  // quarter-res blurred highlight buffer (top-at-t=0)
+uniform sampler2D u_grainTex;     // seamless periodic 256x256 silver-halide grain texture
 
 uniform int u_useLut;
 uniform int u_stampEnabled;
+uniform int u_stampEmissive;      // 1 = additive linear burn-in before vignette & grain
 uniform highp float u_lutSize;
 uniform mediump float u_lutIntensity;
 uniform int u_needsPreLinear;
@@ -244,7 +346,9 @@ uniform mediump float u_grain;         // 0..1
 uniform highp float u_grainSize;       // px cell size
 uniform mediump float u_halation;      // 0..1
 uniform mediump float u_vignette;      // 0..1
+uniform mediump float u_gateWeave;     // 0..1 subtle film gate transport jitter
 uniform int u_vhsEffect;
+uniform int u_assistMode;              // 0=off, 1=peaking, 2=zebras, 3=falsecolor
 
 const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 
@@ -270,17 +374,6 @@ highp float hash12(highp vec2 p) {
   highp vec3 p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
-}
-
-highp float vnoise(highp vec2 p) {
-  highp vec2 i = floor(p);
-  highp vec2 f = fract(p);
-  highp float a = hash12(i);
-  highp float b = hash12(i + vec2(1.0, 0.0));
-  highp float c = hash12(i + vec2(0.0, 1.0));
-  highp float d = hash12(i + vec2(1.0, 1.0));
-  highp vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
 // Exact 4-tap tetrahedral 3D LUT interpolation (sharper skin tones & smoother gradients vs trilinear)
@@ -321,8 +414,8 @@ vec3 sampleLutTetrahedral(vec3 rgb) {
       c2 = texelFetch(u_lut, ivec3(p0.x, p1.y, p1.z), 0).rgb;
       return c000 + f.g * (c1 - c000) + f.b * (c2 - c1) + f.r * (c111 - c2);
     } else {
-      c1 = texelFetch(u_lut, ivec3(p0.x, p1.y, p0.z), 0).rgb;
-      c2 = texelFetch(u_lut, ivec3(p1.x, p1.y, p0.z), 0).rgb;
+      c1 = texelFetch(u_lut, ivec3(p1.x, p1.y, p0.z), 0).rgb;
+      c2 = texelFetch(u_lut, ivec3(p1.x, p1.y, p1.z), 0).rgb;
       return c000 + f.g * (c1 - c000) + f.r * (c2 - c1) + f.b * (c111 - c2);
     }
   }
@@ -371,6 +464,19 @@ vec3 sampleVhsComposite(highp vec2 uv, highp float screenY) {
   return clamp(outRgb, 0.0, 1.0);
 }
 
+// 6-band ARRI-style IRE false color exposure map
+vec3 mapFalseColor(float luma) {
+  if (luma < 0.07) return vec3(0.42, 0.09, 0.64);   // crushed shadows: purple
+  if (luma < 0.20) return vec3(0.09, 0.27, 0.82);   // deep shadows: blue
+  if (luma < 0.38) return vec3(0.15, 0.68, 0.28);   // low-mid: green
+  if (luma < 0.55) return vec3(0.46, 0.46, 0.47);   // 18% middle gray
+  if (luma < 0.92) {
+    // Shoulder: warm pink rising to warning yellow near clip
+    return mix(vec3(0.96, 0.50, 0.62), vec3(0.98, 0.86, 0.16), smoothstep(0.60, 0.85, luma));
+  }
+  return vec3(0.96, 0.12, 0.11);                    // clipped highlights: red
+}
+
 void main() {
   // Unflipped screen UV: v_uv.y = 1.0 is screen top, maps to texture t = 0.0 (top-at-t=0)
   highp vec2 screenUv = vec2(v_uv.x, 1.0 - v_uv.y);
@@ -392,6 +498,16 @@ void main() {
 
   highp vec2 uv = u_mirror == 1 ? vec2(1.0 - v_uv.x, screenUv.y) : screenUv;
   uv = clamp((uv - 0.5) / max(u_zoom, 1.0) + 0.5, 0.0, 1.0);
+
+  // Analog film gate transport weave (sub-pixel to ~2px micro-jitter at 24fps cadence)
+  if (u_gateWeave > 0.001) {
+    highp float wf = floor(u_time * 24.0);
+    highp float jx = (hash12(vec2(wf * 1.13, 3.71)) - 0.5) * 1.6 + sin(wf * 0.43) * 0.55;
+    highp float jy = (hash12(vec2(wf * 1.79, 9.17)) - 0.5) * 1.8 + cos(wf * 0.31) * 0.65;
+    highp vec2 jitterPx = vec2(jx, jy) * (u_gateWeave * 2.0);
+    highp float padScale = 1.0 + (u_gateWeave * 4.5) / max(min(u_resolution.x, u_resolution.y), 1.0);
+    uv = clamp((uv - 0.5) / padScale + 0.5 + jitterPx / max(u_resolution, vec2(1.0)), 0.0, 1.0);
+  }
 
   vec3 color = u_vhsEffect == 1 ? sampleVhsComposite(uv, v_uv.y) : texture(u_image, uv).rgb;
 
@@ -470,6 +586,17 @@ void main() {
     srgb = linearToSrgb(lin);
   }
 
+  // Emissive quartz LED stamp: composite additively in linear light BEFORE vignette & grain
+  // so pressure-plate LED exposure blooms naturally over highlights and receives real grain.
+  if (u_stampEnabled == 1 && u_stampEmissive == 1) {
+    vec4 st = texture(u_stamp, screenUv);
+    if (st.a > 0.002) {
+      vec3 baseLin = srgbToLinear(clamp(srgb, 0.0, 1.0));
+      vec3 ledLin = srgbToLinear(clamp(st.rgb, 0.0, 1.0)) * (st.a * 1.15);
+      srgb = linearToSrgb(clamp(baseLin + ledLin, 0.0, 1.0));
+    }
+  }
+
   // Aspect-corrected vignette
   if (u_vignette > 0.005) {
     highp vec2 center = v_uv - 0.5;
@@ -481,31 +608,72 @@ void main() {
     srgb *= mix(1.0, vig, u_vignette * 0.72);
   }
 
-  // Resolution-independent, density-weighted film grain (luma-biased)
+  // Fast 2-tap tileable silver-halide dye-cloud grain (H&D density-weighted luminance curve)
   if (u_grain > 0.005) {
     highp float cell = max(u_grainSize, 0.75);
-    highp vec2 pxCoord = v_uv * u_resolution;
-    highp float seed = floor(u_time * 24.0) * 19.17;
-    highp vec2 gp = (pxCoord + vec2(seed * 7.3, seed * 13.7)) / cell;
+    highp float invTile = 1.0 / 256.0;
+    highp float frameIdx = floor(u_time * 24.0);
+    // Golden-ratio quasi-random offsets break any cyclic pattern across 4K frames
+    highp vec2 off1 = fract(vec2(frameIdx * 0.75487766, frameIdx * 0.56984029));
+    highp vec2 off2 = fract(vec2(frameIdx * 0.38196601, frameIdx * 0.61803399) + vec2(0.37, 0.73));
+    highp vec2 uv1 = (v_uv * u_resolution) / cell * invTile + off1;
+    highp vec2 uv2 = (v_uv * u_resolution) / (cell * 1.37) * invTile + off2;
 
-    float nR = float(vnoise(gp + vec2(17.31, 91.07)));
-    float nG = float(vnoise(gp + vec2(313.71, 717.13)));
-    float nB = float(vnoise(gp + vec2(547.91, 991.37)));
-    float nLuma = (nR + nG + nB) * 0.333333;
-    vec3 noise = mix(vec3(nLuma), vec3(nR, nG, nB), 0.22) - 0.5;
+    vec3 g1 = texture(u_grainTex, uv1).rgb - 0.5;
+    vec3 g2 = texture(u_grainTex, uv2).rgb - 0.5;
+    vec3 gMix = (g1 + g2 * 0.65) * 0.84;
+    float nLuma = dot(gMix, vec3(0.333333));
+    vec3 noise = mix(vec3(nLuma), gMix, 0.24);
 
+    // H&D curve: peaks in lower-midtones, tapers softly in deep blacks & bright highlights
     float L = clamp(dot(srgb, LUMA709), 0.0, 1.0);
-    float w = sqrt(max(L * (1.0 - L), 0.0)) * 2.0;
-    w *= mix(1.2, 0.7, smoothstep(0.5, 0.95, L));
-    w = mix(0.28, 1.0, w);
+    float midBell = 4.0 * L * (1.0 - L);
+    float hdBias = mix(1.22, 0.62, smoothstep(0.32, 0.92, L));
+    float shadowTaper = smoothstep(0.0, 0.14, L);
+    float w = mix(0.22, 1.0, midBell * hdBias * mix(0.55, 1.0, shadowTaper));
 
-    srgb = clamp(srgb + noise * u_grain * 0.22 * w, 0.0, 1.0);
+    srgb = clamp(srgb + noise * u_grain * 0.30 * w, 0.0, 1.0);
   }
 
-  // Burn-in stamp / watermark drawn in un-mirrored screen space (top-at-t=0)
-  if (u_stampEnabled == 1) {
+  // Non-emissive alpha overlay stamp (VHS / MiniDV / timecode / filmframe / cine)
+  if (u_stampEnabled == 1 && u_stampEmissive == 0) {
     vec4 st = texture(u_stamp, screenUv);
     srgb = mix(srgb, st.rgb, st.a);
+  }
+
+  // Preview-only cinema monitoring assists (always forced to 0 on capture & recording)
+  if (u_assistMode == 1) {
+    // Focus peaking: 4-tap luma gradient edge trace in crisp signal red/white ink
+    highp vec2 tx = 1.0 / max(u_resolution, vec2(1.0));
+    float lC = dot(texture(u_image, uv).rgb, LUMA709);
+    float lL = dot(texture(u_image, clamp(uv - vec2(tx.x, 0.0), 0.0, 1.0)).rgb, LUMA709);
+    float lR = dot(texture(u_image, clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb, LUMA709);
+    float lU = dot(texture(u_image, clamp(uv - vec2(0.0, tx.y), 0.0, 1.0)).rgb, LUMA709);
+    float lD = dot(texture(u_image, clamp(uv + vec2(0.0, tx.y), 0.0, 1.0)).rgb, LUMA709);
+    float edge = length(vec2(lR - lL, lD - lU));
+    if (edge > 0.11) {
+      float peak = smoothstep(0.11, 0.30, edge);
+      vec3 ink = mix(vec3(1.0, 0.22, 0.18), vec3(1.0, 1.0, 1.0), smoothstep(0.32, 0.55, edge));
+      srgb = mix(srgb * 0.65, ink, peak);
+    } else {
+      srgb *= mix(0.88, 1.0, lC);
+    }
+  } else if (u_assistMode == 2) {
+    // Zebras: animated diagonal stripes at >= 0.95 (subtle) and >= 0.99 (strong)
+    float luma = dot(srgb, LUMA709);
+    if (luma >= 0.95) {
+      highp float stripe = mod(gl_FragCoord.x + gl_FragCoord.y + u_time * 36.0, 14.0);
+      if (stripe < 5.0) {
+        if (luma >= 0.99) {
+          srgb = mix(srgb, vec3(1.0, 0.16, 0.14), 0.80);
+        } else {
+          srgb = mix(vec3(0.12), vec3(1.0, 0.98, 0.92), 0.62);
+        }
+      }
+    }
+  } else if (u_assistMode == 3) {
+    // 6-band ARRI-style IRE false color
+    srgb = mapFalseColor(dot(srgb, LUMA709));
   }
 
   fragColor = vec4(srgb, 1.0);
@@ -553,14 +721,36 @@ interface LinToSrgbBundle extends ShaderBase {
   uImage: WebGLUniformLocation | null
 }
 
+interface RawBlitBundle extends ShaderBase {
+  uImage: WebGLUniformLocation | null
+  uMirror: WebGLUniformLocation | null
+  uZoom: WebGLUniformLocation | null
+}
+
+interface DoubleBlendBundle extends ShaderBase {
+  uCurr: WebGLUniformLocation | null
+  uRef: WebGLUniformLocation | null
+  uMode: WebGLUniformLocation | null
+  uMix: WebGLUniformLocation | null
+}
+
+interface NdAccumBundle extends ShaderBase {
+  uCurr: WebGLUniformLocation | null
+  uAccum: WebGLUniformLocation | null
+  uFrameCount: WebGLUniformLocation | null
+  uUseLinear: WebGLUniformLocation | null
+}
+
 interface GradeBundle extends ShaderBase {
   uImage: WebGLUniformLocation | null
   uRaw: WebGLUniformLocation | null
   uLut: WebGLUniformLocation | null
   uStamp: WebGLUniformLocation | null
   uHalationTex: WebGLUniformLocation | null
+  uGrainTex: WebGLUniformLocation | null
   uUseLut: WebGLUniformLocation | null
   uStampEnabled: WebGLUniformLocation | null
+  uStampEmissive: WebGLUniformLocation | null
   uLutSize: WebGLUniformLocation | null
   uLutIntensity: WebGLUniformLocation | null
   uNeedsPreLinear: WebGLUniformLocation | null
@@ -582,7 +772,9 @@ interface GradeBundle extends ShaderBase {
   uGrainSize: WebGLUniformLocation | null
   uHalation: WebGLUniformLocation | null
   uVignette: WebGLUniformLocation | null
+  uGateWeave: WebGLUniformLocation | null
   uVhsEffect: WebGLUniformLocation | null
+  uAssistMode: WebGLUniformLocation | null
 }
 
 interface FboTarget {
@@ -596,6 +788,7 @@ interface FboTarget {
 interface CachedGradeUniforms {
   useLut: number
   stampEnabled: number
+  stampEmissive: number
   lutSize: number
   lutIntensity: number
   needsPreLinear: number
@@ -617,7 +810,9 @@ interface CachedGradeUniforms {
   grainSize: number
   halation: number
   vignette: number
+  gateWeave: number
   vhsEffect: number
+  assistMode: number
 }
 
 type VideoFrameCallbackHandle = number
@@ -641,15 +836,22 @@ export class WebGLPipeline {
   private halationBlurProg: HalationBlurBundle | null = null
   private burstProg: BurstBundle | null = null
   private linToSrgbProg: LinToSrgbBundle | null = null
+  private rawBlitProg: RawBlitBundle | null = null
+  private doubleBlendProg: DoubleBlendBundle | null = null
+  private ndAccumProg: NdAccumBundle | null = null
   private gradeProg: GradeBundle | null = null
 
   private rawTex: WebGLTexture | null = null
   private lutTex: WebGLTexture | null = null
   private stampTex: WebGLTexture | null = null
+  private grainTex: WebGLTexture | null = null
   private stampWidth = 0
   private stampHeight = 0
   private stampEnabled = false
+  private stampEmissive = false
+  private assistMode: AssistMode = 'off'
   private digitalZoom = 1
+  private isRecording = false
   private recordingTurbo = false
   private rawTexAllocated = false
   private activeLutSize = 2
@@ -662,6 +864,20 @@ export class WebGLPipeline {
   private casFbo: FboTarget | null = null
   private halationFboA: FboTarget | null = null
   private halationFboB: FboTarget | null = null
+
+  // Optical double-exposure state (lazy FBOs, 0 idle VRAM)
+  private doubleActive = false
+  private doubleBlend: DoubleBlend = 'screen'
+  private doubleMix = 0.5
+  private doubleRefFbo: FboTarget | null = null
+  private doubleOutFbo: FboTarget | null = null
+
+  // Live ND shutter-drag accumulator state (lazy FBOs, 0 idle VRAM)
+  private ndActive = false
+  private ndFrameCount = 0
+  private ndAccumIdx = 0
+  private ndAccumFbos: [FboTarget | null, FboTarget | null] = [null, null]
+  private ndSrgbFbo: FboTarget | null = null
 
   // Cached uniform state to skip redundant gl.uniform* calls
   private gradeCache: CachedGradeUniforms | null = null
@@ -838,6 +1054,52 @@ export class WebGLPipeline {
       gl.uniform1i(this.linToSrgbProg.uImage, 0)
     }
 
+    const rBase = this.createProgramBase(RAW_BLIT_FRAG_SRC)
+    this.rawBlitProg = rBase
+      ? {
+          ...rBase,
+          uImage: gl.getUniformLocation(rBase.program, 'u_image'),
+          uMirror: gl.getUniformLocation(rBase.program, 'u_mirror'),
+          uZoom: gl.getUniformLocation(rBase.program, 'u_zoom'),
+        }
+      : null
+    if (this.rawBlitProg) {
+      gl.useProgram(this.rawBlitProg.program)
+      gl.uniform1i(this.rawBlitProg.uImage, 0)
+    }
+
+    const dbBase = this.createProgramBase(DOUBLE_BLEND_FRAG_SRC)
+    this.doubleBlendProg = dbBase
+      ? {
+          ...dbBase,
+          uCurr: gl.getUniformLocation(dbBase.program, 'u_curr'),
+          uRef: gl.getUniformLocation(dbBase.program, 'u_ref'),
+          uMode: gl.getUniformLocation(dbBase.program, 'u_mode'),
+          uMix: gl.getUniformLocation(dbBase.program, 'u_mix'),
+        }
+      : null
+    if (this.doubleBlendProg) {
+      gl.useProgram(this.doubleBlendProg.program)
+      gl.uniform1i(this.doubleBlendProg.uCurr, 0)
+      gl.uniform1i(this.doubleBlendProg.uRef, 1)
+    }
+
+    const ndBase = this.createProgramBase(ND_ACCUM_FRAG_SRC)
+    this.ndAccumProg = ndBase
+      ? {
+          ...ndBase,
+          uCurr: gl.getUniformLocation(ndBase.program, 'u_curr'),
+          uAccum: gl.getUniformLocation(ndBase.program, 'u_accum'),
+          uFrameCount: gl.getUniformLocation(ndBase.program, 'u_frameCount'),
+          uUseLinear: gl.getUniformLocation(ndBase.program, 'u_useLinear'),
+        }
+      : null
+    if (this.ndAccumProg) {
+      gl.useProgram(this.ndAccumProg.program)
+      gl.uniform1i(this.ndAccumProg.uCurr, 0)
+      gl.uniform1i(this.ndAccumProg.uAccum, 1)
+    }
+
     const gBase = this.createProgramBase(GRADE_FRAG_SRC)
     this.gradeProg = gBase
       ? {
@@ -847,8 +1109,10 @@ export class WebGLPipeline {
           uLut: gl.getUniformLocation(gBase.program, 'u_lut'),
           uStamp: gl.getUniformLocation(gBase.program, 'u_stamp'),
           uHalationTex: gl.getUniformLocation(gBase.program, 'u_halationTex'),
+          uGrainTex: gl.getUniformLocation(gBase.program, 'u_grainTex'),
           uUseLut: gl.getUniformLocation(gBase.program, 'u_useLut'),
           uStampEnabled: gl.getUniformLocation(gBase.program, 'u_stampEnabled'),
+          uStampEmissive: gl.getUniformLocation(gBase.program, 'u_stampEmissive'),
           uLutSize: gl.getUniformLocation(gBase.program, 'u_lutSize'),
           uLutIntensity: gl.getUniformLocation(gBase.program, 'u_lutIntensity'),
           uNeedsPreLinear: gl.getUniformLocation(gBase.program, 'u_needsPreLinear'),
@@ -870,7 +1134,9 @@ export class WebGLPipeline {
           uGrainSize: gl.getUniformLocation(gBase.program, 'u_grainSize'),
           uHalation: gl.getUniformLocation(gBase.program, 'u_halation'),
           uVignette: gl.getUniformLocation(gBase.program, 'u_vignette'),
+          uGateWeave: gl.getUniformLocation(gBase.program, 'u_gateWeave'),
           uVhsEffect: gl.getUniformLocation(gBase.program, 'u_vhsEffect'),
+          uAssistMode: gl.getUniformLocation(gBase.program, 'u_assistMode'),
         }
       : null
     if (this.gradeProg) {
@@ -880,6 +1146,7 @@ export class WebGLPipeline {
       gl.uniform1i(this.gradeProg.uLut, 2)
       gl.uniform1i(this.gradeProg.uStamp, 3)
       gl.uniform1i(this.gradeProg.uHalationTex, 4)
+      gl.uniform1i(this.gradeProg.uGrainTex, 5)
     }
 
     // Raw video upload texture
@@ -912,6 +1179,9 @@ export class WebGLPipeline {
     this.stampHeight = 1
     this.stampEnabled = false
 
+    // Pre-baked seamless 256x256 tileable silver-halide dye-cloud grain texture (256 KB VRAM)
+    this.grainTex = this.createGrainTexture(gl)
+
     // Keep UNPACK_FLIP_Y_WEBGL permanently false for fast Android ANGLE/Vulkan video upload
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
 
@@ -922,6 +1192,83 @@ export class WebGLPipeline {
     this.gradeCache = null
     this.casCache = null
     this.denoiseCache = null
+  }
+
+  /**
+   * Deterministically bakes a seamless periodic 256x256 RGBA8 silver-halide dye-cloud
+   * grain texture using Box-Muller Gaussian sampling and toroidal 3x3 neighbor clumping.
+   */
+  private createGrainTexture(gl: WebGL2RenderingContext): WebGLTexture | null {
+    const size = 256
+    const total = size * size
+    const channels = [
+      new Float32Array(total),
+      new Float32Array(total),
+      new Float32Array(total),
+    ]
+
+    // Deterministic Mulberry32 PRNG so grain stays consistent across reloads/context restores
+    let seed = 0x9e3779b9
+    const rand = (): number => {
+      seed = (seed + 0x6d2b79f5) | 0
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+
+    for (let c = 0; c < 3; c++) {
+      const buf = channels[c]
+      for (let i = 0; i < total; i += 2) {
+        const u1 = Math.max(1e-6, rand())
+        const u2 = rand()
+        const mag = Math.sqrt(-2 * Math.log(u1))
+        const theta = 2 * Math.PI * u2
+        buf[i] = mag * Math.cos(theta)
+        if (i + 1 < total) buf[i + 1] = mag * Math.sin(theta)
+      }
+    }
+
+    const rgba = new Uint8Array(total * 4)
+    const mask = size - 1
+    for (let c = 0; c < 3; c++) {
+      const src = channels[c]
+      const clumped = new Float32Array(total)
+      let sumSq = 0
+      for (let y = 0; y < size; y++) {
+        const ym = ((y - 1) & mask) * size
+        const y0 = y * size
+        const yp = ((y + 1) & mask) * size
+        for (let x = 0; x < size; x++) {
+          const xm = (x - 1) & mask
+          const xp = (x + 1) & mask
+          const v =
+            src[y0 + x] * 0.52 +
+            (src[y0 + xm] + src[y0 + xp] + src[ym + x] + src[yp + x]) * 0.09 +
+            (src[ym + xm] + src[ym + xp] + src[yp + xm] + src[yp + xp]) * 0.03
+          clumped[y0 + x] = v
+          sumSq += v * v
+        }
+      }
+      const std = Math.sqrt(sumSq / total) || 1
+      const scale = 0.18 / std
+      for (let i = 0; i < total; i++) {
+        rgba[i * 4 + c] = Math.max(0, Math.min(255, Math.round((0.5 + clumped[i] * scale) * 255)))
+      }
+    }
+    for (let i = 0; i < total; i++) {
+      rgba[i * 4 + 3] = Math.round((rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3)
+    }
+
+    const tex = gl.createTexture()
+    if (!tex) return null
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
+    return tex
   }
 
   private uploadIdentityLut() {
@@ -1112,6 +1459,84 @@ export class WebGLPipeline {
     this.releaseHistoryFbos()
     this.releaseCasFbo()
     this.releaseHalationFbos()
+    this.deleteFbo(this.doubleOutFbo)
+    this.doubleOutFbo = null
+    if (this.ndActive) {
+      this.releaseNdFbos()
+      this.ndFrameCount = 0
+      this.ndAccumIdx = 0
+    }
+  }
+
+  private releaseDoubleFbos() {
+    this.deleteFbo(this.doubleRefFbo)
+    this.deleteFbo(this.doubleOutFbo)
+    this.doubleRefFbo = null
+    this.doubleOutFbo = null
+  }
+
+  private ensureDoubleOutFbo(width: number, height: number): FboTarget | null {
+    if (this.doubleOutFbo && this.doubleOutFbo.width === width && this.doubleOutFbo.height === height) {
+      return this.doubleOutFbo
+    }
+    this.deleteFbo(this.doubleOutFbo)
+    this.doubleOutFbo = this.createFbo(width, height, false)
+    return this.doubleOutFbo
+  }
+
+  private releaseNdFbos() {
+    this.deleteFbo(this.ndAccumFbos[0])
+    this.deleteFbo(this.ndAccumFbos[1])
+    this.deleteFbo(this.ndSrgbFbo)
+    this.ndAccumFbos = [null, null]
+    this.ndSrgbFbo = null
+  }
+
+  private ensureNdFbos(width: number, height: number): boolean {
+    const a = this.ndAccumFbos[0]
+    const b = this.ndAccumFbos[1]
+    const s = this.ndSrgbFbo
+    if (
+      a &&
+      b &&
+      s &&
+      a.width === width &&
+      a.height === height &&
+      b.width === width &&
+      b.height === height &&
+      s.width === width &&
+      s.height === height
+    ) {
+      return true
+    }
+    this.releaseNdFbos()
+    const nextA = this.createFbo(width, height, true)
+    const nextB = this.createFbo(width, height, true)
+    const nextS = this.createFbo(width, height, false)
+    if (!nextA || !nextB || !nextS) {
+      this.deleteFbo(nextA)
+      this.deleteFbo(nextB)
+      this.deleteFbo(nextS)
+      return false
+    }
+    this.ndAccumFbos = [nextA, nextB]
+    this.ndSrgbFbo = nextS
+    this.ndFrameCount = 0
+    this.ndAccumIdx = 0
+    return true
+  }
+
+  private assistModeToInt(mode: AssistMode): number {
+    if (mode === 'peaking') return 1
+    if (mode === 'zebras') return 2
+    if (mode === 'falsecolor') return 3
+    return 0
+  }
+
+  private doubleBlendToInt(mode: DoubleBlend): number {
+    if (mode === 'add') return 1
+    if (mode === 'multiply') return 2
+    return 0
   }
 
   isSupported(): boolean {
@@ -1140,8 +1565,11 @@ export class WebGLPipeline {
       g.grain <= 0.005 &&
       g.halation <= 0.005 &&
       g.vignette <= 0.005 &&
+      (g.gateWeave ?? 0) <= 0.001 &&
       !g.vhsEffect &&
       !this.stampEnabled &&
+      !this.doubleActive &&
+      !this.ndActive &&
       this.digitalZoom <= 1.001 &&
       !this.splitEnabled &&
       !this.quality.mirrorCapture &&
@@ -1202,11 +1630,20 @@ export class WebGLPipeline {
   }
 
   setRecordingMode(recording: boolean, mobileTurbo: boolean) {
+    this.isRecording = recording
     this.recordingTurbo = recording && mobileTurbo
     if (this.recordingTurbo) {
       // Free transient FBOs while mobile recording bypasses denoise/CAS
       this.releaseHistoryFbos()
       this.releaseCasFbo()
+    }
+  }
+
+  /** Sets preview-only cinema monitoring assist (never burned into captures or recordings). */
+  setAssistMode(mode: AssistMode) {
+    this.assistMode = mode
+    if (this.activeVideo && !this.recordingTurbo) {
+      this.renderFrame(this.activeVideo, false)
     }
   }
 
@@ -1225,9 +1662,13 @@ export class WebGLPipeline {
     }
   }
 
-  /** Uploads a transparent overlay canvas (date / timecode / camcorder) using persistent texSubImage2D */
-  uploadStamp(canvas: HTMLCanvasElement | null, enabled: boolean) {
+  /**
+   * Uploads a transparent overlay canvas (date / timecode / camcorder) using persistent texSubImage2D.
+   * When `emissive` is true, composites additively in linear light before vignette & grain.
+   */
+  uploadStamp(canvas: HTMLCanvasElement | null, enabled: boolean, emissive = false) {
     this.stampEnabled = enabled && Boolean(canvas)
+    this.stampEmissive = this.stampEnabled && emissive
     const gl = this.gl
     if (!gl || !this.stampTex || !canvas || !enabled) {
       if (this.activeVideo && !this.running && !this.recordingTurbo) {
@@ -1353,7 +1794,90 @@ export class WebGLPipeline {
     return fboA.tex
   }
 
-  private runPostFromRaw(sourceTex: WebGLTexture, mirror: boolean, allowSplit: boolean) {
+  private runDoubleBlendPass(currTex: WebGLTexture, width: number, height: number): WebGLTexture | null {
+    const gl = this.gl
+    if (
+      !gl ||
+      !this.doubleActive ||
+      !this.doubleRefFbo ||
+      !this.doubleBlendProg ||
+      !this.quadVao
+    ) {
+      return null
+    }
+    const outFbo = this.ensureDoubleOutFbo(width, height)
+    if (!outFbo) return null
+
+    gl.bindVertexArray(this.quadVao)
+    gl.viewport(0, 0, width, height)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, outFbo.fbo)
+    gl.useProgram(this.doubleBlendProg.program)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, currTex)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, this.doubleRefFbo.tex)
+    gl.uniform1i(this.doubleBlendProg.uMode, this.doubleBlendToInt(this.doubleBlend))
+    gl.uniform1f(this.doubleBlendProg.uMix, this.doubleMix)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    return outFbo.tex
+  }
+
+  private runNdAccumPass(currTex: WebGLTexture, width: number, height: number, shouldAccumulate: boolean): WebGLTexture | null {
+    const gl = this.gl
+    if (
+      !gl ||
+      !this.ndActive ||
+      !this.ndAccumProg ||
+      !this.linToSrgbProg ||
+      !this.quadVao ||
+      !this.ensureNdFbos(width, height)
+    ) {
+      return null
+    }
+
+    const prevFbo = this.ndAccumFbos[this.ndAccumIdx]!
+    const nextFbo = this.ndAccumFbos[1 - this.ndAccumIdx]!
+    const srgbFbo = this.ndSrgbFbo!
+    const useLinear = nextFbo.isFloat ? 1 : 0
+
+    gl.bindVertexArray(this.quadVao)
+    gl.viewport(0, 0, width, height)
+
+    if (shouldAccumulate) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo.fbo)
+      gl.useProgram(this.ndAccumProg.program)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, currTex)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, prevFbo.tex)
+      gl.uniform1f(this.ndAccumProg.uFrameCount, this.ndFrameCount)
+      gl.uniform1i(this.ndAccumProg.uUseLinear, useLinear)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+      this.ndAccumIdx = 1 - this.ndAccumIdx
+      this.ndFrameCount += 1
+
+      if (useLinear === 1) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, srgbFbo.fbo)
+        gl.useProgram(this.linToSrgbProg.program)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, nextFbo.tex)
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        return srgbFbo.tex
+      }
+      return nextFbo.tex
+    }
+
+    if (this.ndFrameCount === 0) return null
+    return useLinear === 1 ? srgbFbo.tex : prevFbo.tex
+  }
+
+  private runPostFromRaw(
+    sourceTex: WebGLTexture,
+    mirror: boolean,
+    allowSplit: boolean,
+    allowAssist = true
+  ) {
     const gl = this.gl
     if (!gl || !this.quadVao || !this.gradeProg) return
 
@@ -1408,9 +1932,14 @@ export class WebGLPipeline {
       gl.activeTexture(gl.TEXTURE4)
       gl.bindTexture(gl.TEXTURE_2D, halationTex)
     }
+    if (this.grainTex) {
+      gl.activeTexture(gl.TEXTURE5)
+      gl.bindTexture(gl.TEXTURE_2D, this.grainTex)
+    }
 
     const useLut = this.hasActiveLut ? 1 : 0
     const stampEnabled = this.stampEnabled ? 1 : 0
+    const stampEmissive = this.stampEmissive ? 1 : 0
     const needsPreLinear =
       Math.abs(g.exposure) > 0.001 || Math.abs(g.temperature) > 0.001 || Math.abs(g.tint) > 0.001
         ? 1
@@ -1426,17 +1955,21 @@ export class WebGLPipeline {
     const splitInt = allowSplit && this.splitEnabled ? 1 : 0
     const vhsInt = g.vhsEffect ? 1 : 0
     const halationAmt = halationTex ? g.halation : 0
+    const gateWeave = Math.max(0, Math.min(1, g.gateWeave ?? 0))
+    const assistInt =
+      allowAssist && !this.isRecording ? this.assistModeToInt(this.assistMode) : 0
 
     const gc = this.gradeCache
     const gp = this.gradeProg
 
-    // Time updates for animated grain or VHS jitter only
-    if (g.grain > 0.005 || vhsInt === 1) {
+    // Time updates for animated grain, VHS jitter, gate weave, or zebra stripes
+    if (g.grain > 0.005 || vhsInt === 1 || gateWeave > 0.001 || assistInt === 2) {
       gl.uniform1f(gp.uTime, (performance.now() - this.startTime) / 1000)
     }
 
     if (!gc || gc.useLut !== useLut) gl.uniform1i(gp.uUseLut, useLut)
     if (!gc || gc.stampEnabled !== stampEnabled) gl.uniform1i(gp.uStampEnabled, stampEnabled)
+    if (!gc || gc.stampEmissive !== stampEmissive) gl.uniform1i(gp.uStampEmissive, stampEmissive)
     if (!gc || gc.lutSize !== this.activeLutSize) gl.uniform1f(gp.uLutSize, this.activeLutSize)
     if (!gc || gc.lutIntensity !== g.lutIntensity) gl.uniform1f(gp.uLutIntensity, g.lutIntensity)
     if (!gc || gc.needsPreLinear !== needsPreLinear) gl.uniform1i(gp.uNeedsPreLinear, needsPreLinear)
@@ -1457,11 +1990,14 @@ export class WebGLPipeline {
     if (!gc || gc.grainSize !== g.grainSize) gl.uniform1f(gp.uGrainSize, g.grainSize)
     if (!gc || gc.halation !== halationAmt) gl.uniform1f(gp.uHalation, halationAmt)
     if (!gc || gc.vignette !== g.vignette) gl.uniform1f(gp.uVignette, g.vignette)
+    if (!gc || gc.gateWeave !== gateWeave) gl.uniform1f(gp.uGateWeave, gateWeave)
     if (!gc || gc.vhsEffect !== vhsInt) gl.uniform1i(gp.uVhsEffect, vhsInt)
+    if (!gc || gc.assistMode !== assistInt) gl.uniform1i(gp.uAssistMode, assistInt)
 
     this.gradeCache = {
       useLut,
       stampEnabled,
+      stampEmissive,
       lutSize: this.activeLutSize,
       lutIntensity: g.lutIntensity,
       needsPreLinear,
@@ -1483,13 +2019,21 @@ export class WebGLPipeline {
       grainSize: g.grainSize,
       halation: halationAmt,
       vignette: g.vignette,
+      gateWeave,
       vhsEffect: vhsInt,
+      assistMode: assistInt,
     }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
-  renderFrame(video: HTMLVideoElement, forceUpload = false, mirror = this.quality.mirrorPreview, allowSplit = true) {
+  renderFrame(
+    video: HTMLVideoElement,
+    forceUpload = false,
+    mirror = this.quality.mirrorPreview,
+    allowSplit = true,
+    allowAssist = true
+  ) {
     const gl = this.gl
     if (!gl || !this.isSupported() || !this.denoiseProg || !this.rawTex) return
     if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return
@@ -1504,48 +2048,56 @@ export class WebGLPipeline {
     const h = this.currentHeight
     if (!w || !h) return
 
-    let denoisedTex: WebGLTexture = this.rawTex
-    const wantDenoise = !this.recordingTurbo && this.quality.denoise > 0.001
+    let inputTex: WebGLTexture = this.rawTex
 
-    if (wantDenoise && this.ensureHistoryFbos(w, h) && this.quadVao) {
-      const prevFbo = this.historyFbos[this.historyIdx]!
-      const nextFbo = this.historyFbos[1 - this.historyIdx]!
+    if (this.ndActive) {
+      const ndTex = this.runNdAccumPass(inputTex, w, h, shouldUpload)
+      if (ndTex) inputTex = ndTex
+    } else if (this.doubleActive) {
+      const blendedTex = this.runDoubleBlendPass(inputTex, w, h)
+      if (blendedTex) inputTex = blendedTex
+    } else {
+      const wantDenoise = !this.recordingTurbo && this.quality.denoise > 0.001
+      if (wantDenoise && this.ensureHistoryFbos(w, h) && this.quadVao) {
+        const prevFbo = this.historyFbos[this.historyIdx]!
+        const nextFbo = this.historyFbos[1 - this.historyIdx]!
 
-      if (shouldUpload) {
-        gl.bindVertexArray(this.quadVao)
-        gl.viewport(0, 0, w, h)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo.fbo)
-        gl.useProgram(this.denoiseProg.program)
+        if (shouldUpload) {
+          gl.bindVertexArray(this.quadVao)
+          gl.viewport(0, 0, w, h)
+          gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo.fbo)
+          gl.useProgram(this.denoiseProg.program)
 
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, prevFbo.tex)
+          gl.activeTexture(gl.TEXTURE0)
+          gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+          gl.activeTexture(gl.TEXTURE1)
+          gl.bindTexture(gl.TEXTURE_2D, prevFbo.tex)
 
-        const dc = this.denoiseCache
-        const hasHistInt = this.hasHistory ? 1 : 0
-        if (!dc || dc.w !== w || dc.h !== h) {
-          gl.uniform2f(this.denoiseProg.uTexel, 1 / w, 1 / h)
+          const dc = this.denoiseCache
+          const hasHistInt = this.hasHistory ? 1 : 0
+          if (!dc || dc.w !== w || dc.h !== h) {
+            gl.uniform2f(this.denoiseProg.uTexel, 1 / w, 1 / h)
+          }
+          if (!dc || dc.strength !== this.quality.denoise) {
+            gl.uniform1f(this.denoiseProg.uStrength, this.quality.denoise)
+          }
+          if (!dc || dc.hasHistory !== hasHistInt) {
+            gl.uniform1i(this.denoiseProg.uHasHistory, hasHistInt)
+          }
+          this.denoiseCache = { w, h, strength: this.quality.denoise, hasHistory: hasHistInt }
+
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+          this.historyIdx = 1 - this.historyIdx
+          this.hasHistory = true
+          inputTex = nextFbo.tex
+        } else if (this.hasHistory) {
+          inputTex = prevFbo.tex
         }
-        if (!dc || dc.strength !== this.quality.denoise) {
-          gl.uniform1f(this.denoiseProg.uStrength, this.quality.denoise)
-        }
-        if (!dc || dc.hasHistory !== hasHistInt) {
-          gl.uniform1i(this.denoiseProg.uHasHistory, hasHistInt)
-        }
-        this.denoiseCache = { w, h, strength: this.quality.denoise, hasHistory: hasHistInt }
-
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-
-        this.historyIdx = 1 - this.historyIdx
-        this.hasHistory = true
-        denoisedTex = nextFbo.tex
-      } else if (this.hasHistory) {
-        denoisedTex = prevFbo.tex
       }
     }
 
-    this.runPostFromRaw(denoisedTex, mirror, allowSplit)
+    this.runPostFromRaw(inputTex, mirror, allowSplit, allowAssist)
     this.trackFps(shouldUpload)
   }
 
@@ -1610,10 +2162,266 @@ export class WebGLPipeline {
     }
   }
 
-  private canvasToBlob(mime: CaptureFormat, quality: number): Promise<Blob | null> {
+  private canvasToBlob(mime: string, quality: number): Promise<Blob | null> {
     return new Promise((resolve) => {
       this.canvas.toBlob((blob) => resolve(blob), mime, mime === 'image/png' ? undefined : quality)
     })
+  }
+
+  // --- Optical Double-Exposure (lazy FBO, 0 idle VRAM) ---
+
+  /** Freezes the current raw camera frame into a lazy FBO and enables live ghost blend preview. */
+  captureDoubleRef(): boolean {
+    const gl = this.gl
+    if (!gl || !this.isSupported() || !this.doubleBlendProg || !this.quadVao || !this.rawTex) {
+      return false
+    }
+    if (!this.rawTexAllocated && this.activeVideo) {
+      if (!this.uploadVideoFrame(this.activeVideo)) return false
+    }
+    const w = this.currentWidth
+    const h = this.currentHeight
+    if (!w || !h || !this.rawTexAllocated) return false
+
+    this.releaseDoubleFbos()
+    const refFbo = this.createFbo(w, h, false)
+    if (!refFbo) return false
+
+    gl.bindVertexArray(this.quadVao)
+    gl.viewport(0, 0, w, h)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, refFbo.fbo)
+    gl.useProgram(this.doubleBlendProg.program)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+    gl.uniform1i(this.doubleBlendProg.uMode, -1)
+    gl.uniform1f(this.doubleBlendProg.uMix, this.doubleMix)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    this.doubleRefFbo = refFbo
+    this.doubleActive = true
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false)
+    }
+    return true
+  }
+
+  setDoubleBlend(mode: DoubleBlend, mix = this.doubleMix) {
+    this.doubleBlend = mode
+    this.doubleMix = Math.max(0, Math.min(1, mix))
+    if (this.activeVideo && this.doubleActive) {
+      this.renderFrame(this.activeVideo, false)
+    }
+  }
+
+  isDoubleActive(): boolean {
+    return this.doubleActive
+  }
+
+  async captureDoubleFrame(
+    format: CaptureFormat | string = this.quality.captureFormat,
+    quality: number = this.quality.captureQuality
+  ): Promise<Blob | null> {
+    if (!this.isSupported() || !this.doubleActive || !this.doubleRefFbo || !this.rawTex) {
+      return null
+    }
+    if (this.activeVideo) {
+      this.uploadVideoFrame(this.activeVideo)
+    }
+    const w = this.currentWidth
+    const h = this.currentHeight
+    if (!w || !h) return null
+
+    const blendedTex = this.runDoubleBlendPass(this.rawTex, w, h) ?? this.rawTex
+    this.runPostFromRaw(blendedTex, this.quality.mirrorCapture, false, false)
+    const blob = await this.canvasToBlob(format, quality)
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false, this.quality.mirrorPreview, true, true)
+    }
+    return blob
+  }
+
+  clearDoubleRef() {
+    this.doubleActive = false
+    this.releaseDoubleFbos()
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false)
+    }
+  }
+
+  // --- Live ND Shutter-Drag Accumulator (lazy FBO, 0 idle VRAM) ---
+
+  beginNdDrag() {
+    this.releaseNdFbos()
+    this.ndFrameCount = 0
+    this.ndAccumIdx = 0
+    this.ndActive = true
+    if (this.activeVideo && this.rawTexAllocated && this.rawTex) {
+      const ndTex = this.runNdAccumPass(this.rawTex, this.currentWidth, this.currentHeight, true)
+      if (ndTex) {
+        this.runPostFromRaw(ndTex, this.quality.mirrorPreview, true, true)
+      }
+    }
+  }
+
+  isNdActive(): boolean {
+    return this.ndActive
+  }
+
+  getNdFrameCount(): number {
+    return this.ndFrameCount
+  }
+
+  async finishNdDrag(
+    format: CaptureFormat | string = this.quality.captureFormat,
+    quality: number = this.quality.captureQuality
+  ): Promise<Blob | null> {
+    if (!this.isSupported() || !this.ndActive) {
+      this.cancelNdDrag()
+      return null
+    }
+    try {
+      if (this.ndFrameCount === 0 && this.activeVideo && this.uploadVideoFrame(this.activeVideo) && this.rawTex) {
+        this.runNdAccumPass(this.rawTex, this.currentWidth, this.currentHeight, true)
+      }
+      if (this.ndFrameCount === 0) return null
+
+      const ndTex = this.runNdAccumPass(this.rawTex!, this.currentWidth, this.currentHeight, false)
+      if (!ndTex) return null
+
+      this.runPostFromRaw(ndTex, this.quality.mirrorCapture, false, false)
+      return await this.canvasToBlob(format, quality)
+    } finally {
+      this.ndActive = false
+      this.ndFrameCount = 0
+      this.ndAccumIdx = 0
+      this.releaseNdFbos()
+      if (this.activeVideo) {
+        this.renderFrame(this.activeVideo, false, this.quality.mirrorPreview, true, true)
+      }
+    }
+  }
+
+  cancelNdDrag() {
+    this.ndActive = false
+    this.ndFrameCount = 0
+    this.ndAccumIdx = 0
+    this.releaseNdFbos()
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false)
+    }
+  }
+
+  // --- Digital Negative & Offline Darkroom Re-Grade ---
+
+  /** Exports the clean un-graded pre-LUT, pre-stamp raw camera frame (honoring mirrorCapture). */
+  async captureRawFrame(
+    format: CaptureFormat | string = this.quality.captureFormat,
+    quality: number = this.quality.captureQuality
+  ): Promise<Blob | null> {
+    const gl = this.gl
+    if (!gl || !this.isSupported() || !this.rawBlitProg || !this.quadVao || !this.rawTex) {
+      return null
+    }
+    if (this.activeVideo) {
+      this.uploadVideoFrame(this.activeVideo)
+    }
+    const w = this.currentWidth
+    const h = this.currentHeight
+    if (!w || !h || !this.rawTexAllocated) return null
+
+    gl.bindVertexArray(this.quadVao)
+    gl.viewport(0, 0, w, h)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.useProgram(this.rawBlitProg.program)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.rawTex)
+    gl.uniform1i(this.rawBlitProg.uMirror, this.quality.mirrorCapture ? 1 : 0)
+    gl.uniform1f(this.rawBlitProg.uZoom, this.digitalZoom)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    const blob = await this.canvasToBlob(format, quality)
+    if (this.activeVideo) {
+      this.renderFrame(this.activeVideo, false, this.quality.mirrorPreview, true, true)
+    }
+    return blob
+  }
+
+  /**
+   * Grades any saved photo through the active WebGL2 LUT, sliders, halation, grain,
+   * vignette, and stamp pipeline for offline darkroom re-grading.
+   */
+  async gradeImageToBlob(
+    source: HTMLImageElement | ImageBitmap | HTMLCanvasElement,
+    format: CaptureFormat | string = this.quality.captureFormat,
+    quality: number = this.quality.captureQuality
+  ): Promise<Blob | null> {
+    const gl = this.gl
+    if (!gl || !this.isSupported() || !this.gradeProg || !this.quadVao) return null
+
+    const rawW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width
+    const rawH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height
+    if (!rawW || !rawH) return null
+
+    const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number
+    const scale = Math.max(rawW, rawH) > maxTexSize ? maxTexSize / Math.max(rawW, rawH) : 1
+    const targetW = Math.max(1, Math.round(rawW * scale))
+    const targetH = Math.max(1, Math.round(rawH * scale))
+
+    const wasRunning = this.running
+    this.stopRenderLoop()
+
+    const prevW = this.currentWidth
+    const prevH = this.currentHeight
+    const prevCanvasW = this.canvas.width
+    const prevCanvasH = this.canvas.height
+    const prevZoom = this.digitalZoom
+    const prevTurbo = this.recordingTurbo
+    const sizeChanged = targetW !== prevW || targetH !== prevH
+
+    const srcTex = gl.createTexture()
+    if (!srcTex) {
+      if (wasRunning && this.activeVideo) this.startRenderLoop(this.activeVideo)
+      return null
+    }
+
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, srcTex)
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
+
+      this.currentWidth = targetW
+      this.currentHeight = targetH
+      this.canvas.width = targetW
+      this.canvas.height = targetH
+      this.digitalZoom = 1
+      this.recordingTurbo = true // Skip temporal/camera CAS FBOs for clean still re-grade
+      this.gradeCache = null
+
+      this.runPostFromRaw(srcTex, false, false, false)
+      return await this.canvasToBlob(format, quality)
+    } finally {
+      gl.deleteTexture(srcTex)
+      this.currentWidth = prevW
+      this.currentHeight = prevH
+      this.canvas.width = prevCanvasW
+      this.canvas.height = prevCanvasH
+      this.digitalZoom = prevZoom
+      this.recordingTurbo = prevTurbo
+      this.gradeCache = null
+      this.casCache = null
+      if (sizeChanged) {
+        this.releaseHalationFbos()
+      }
+      if (wasRunning && this.activeVideo) {
+        this.startRenderLoop(this.activeVideo)
+      }
+    }
   }
 
   async captureSingleFrame(
@@ -1622,12 +2430,12 @@ export class WebGLPipeline {
     quality: number = this.quality.captureQuality
   ): Promise<{ blob: Blob; width: number; height: number } | null> {
     if (!this.isSupported()) return null
-    // Force fresh render right before toBlob (no preserveDrawingBuffer overhead!)
-    this.renderFrame(video, true, this.quality.mirrorCapture, false)
+    // Force fresh render right before toBlob (no preserveDrawingBuffer overhead, no assists!)
+    this.renderFrame(video, true, this.quality.mirrorCapture, false, false)
     const blob = await this.canvasToBlob(mime, quality)
     if (!blob) return null
-    // Restore preview mirror state cleanly for next display frame
-    this.renderFrame(video, false, this.quality.mirrorPreview, true)
+    // Restore preview mirror & assist state cleanly for next display frame
+    this.renderFrame(video, false, this.quality.mirrorPreview, true, true)
     return { blob, width: this.currentWidth, height: this.currentHeight }
   }
 
@@ -1757,8 +2565,8 @@ export class WebGLPipeline {
       gl.bindTexture(gl.TEXTURE_2D, finalAccum.tex)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
 
-      // Run CAS + 3D LUT + Film Grade on stacked image without split divider
-      this.runPostFromRaw(burstSrgbFbo.tex, this.quality.mirrorCapture, false)
+      // Run CAS + 3D LUT + Film Grade on stacked image without split divider or assists
+      this.runPostFromRaw(burstSrgbFbo.tex, this.quality.mirrorCapture, false, false)
 
       const blob = await this.canvasToBlob(mime, quality)
       if (!blob) return null
@@ -1793,10 +2601,13 @@ export class WebGLPipeline {
     this.releaseHistoryFbos()
     this.releaseCasFbo()
     this.releaseHalationFbos()
+    this.releaseDoubleFbos()
+    this.releaseNdFbos()
 
     if (this.rawTex) gl.deleteTexture(this.rawTex)
     if (this.lutTex) gl.deleteTexture(this.lutTex)
     if (this.stampTex) gl.deleteTexture(this.stampTex)
+    if (this.grainTex) gl.deleteTexture(this.grainTex)
     if (this.quadBuf) gl.deleteBuffer(this.quadBuf)
     if (this.quadVao) gl.deleteVertexArray(this.quadVao)
 
@@ -1806,6 +2617,9 @@ export class WebGLPipeline {
     this.deleteProgramBase(this.halationBlurProg)
     this.deleteProgramBase(this.burstProg)
     this.deleteProgramBase(this.linToSrgbProg)
+    this.deleteProgramBase(this.rawBlitProg)
+    this.deleteProgramBase(this.doubleBlendProg)
+    this.deleteProgramBase(this.ndAccumProg)
     this.deleteProgramBase(this.gradeProg)
 
     this.activeVideo = null

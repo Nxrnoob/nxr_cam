@@ -156,6 +156,134 @@ select {
 .grid-overlay.crosshair::before { left: 50%; top: 44%; bottom: 44%; width: 1px; transform: translateX(-0.5px); }
 .grid-overlay.crosshair::after { top: 50%; left: 46%; right: 46%; height: 1px; transform: translateY(-0.5px); }
 
+/* Golden-ratio SVG grid & rangefinder bright-lines */
+.grid-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 3;
+}
+.grid-svg line {
+  stroke: var(--ink-line-soft);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.rf-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.rf-brightline {
+  width: 68%;
+  height: 68%;
+  border: 1px solid var(--ink-line-bright);
+  box-shadow: 0 0 0 1px rgba(8, 8, 9, 0.45);
+}
+.rf-patch {
+  position: absolute;
+  width: 14%;
+  height: 14%;
+  min-width: 48px;
+  min-height: 48px;
+  border: 1px solid var(--ink-line-mid);
+  background: rgba(244, 243, 239, 0.04);
+}
+.rf-patch::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  transform: translate(-50%, -50%);
+  background: var(--ink-line-bright);
+}
+
+/* Aspect-ratio etched frame-line mask (preview only, never burned in) */
+.aspect-mask {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.aspect-frame {
+  border: 1px solid var(--ink-line-bright);
+  box-shadow: 0 0 0 9999px rgba(8, 8, 9, 0.56);
+}
+
+/* Gyro horizon level */
+.horizon-wrap {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(240px, 58vw);
+  height: 40px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.horizon-bar {
+  width: 66%;
+  height: 1px;
+  background: var(--ink-line-bright);
+  box-shadow: 0 1px 4px var(--shadow-edge);
+  transition: background var(--dur-micro) var(--ease-out);
+}
+.horizon-bar.level {
+  height: 2px;
+  background: #e08e36;
+}
+.horizon-tick {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 1px;
+  transform: translateY(-50%);
+  background: var(--ink-line-mid);
+}
+.horizon-tick.left { left: 0; }
+.horizon-tick.right { right: 0; }
+
+/* Drag-and-drop .cube LUT hint */
+.camera-shell.cube-drop-active::after {
+  content: '';
+  position: absolute;
+  inset: 12px;
+  border: 1px dashed var(--ink);
+  background: rgba(8, 8, 9, 0.45);
+  pointer-events: none;
+  z-index: 28;
+}
+.cube-drop-hint {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 10px 18px;
+  border: 1px solid var(--ink);
+  background: var(--surface-scrim);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  pointer-events: none;
+  z-index: 29;
+}
+
 /* ---- Top Edge: Quiet Readout (Left) + Secondary Utility Icons (Right) ---- */
 .top-zone {
   position: absolute;
@@ -227,6 +355,112 @@ select {
   line-height: 1.2;
   white-space: nowrap;
   flex-shrink: 0;
+}
+.rec-tel {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 6px;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+  color: var(--ink);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Live hairline VU meter + clip dot */
+.vu-mini {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.vu-track {
+  position: relative;
+  width: 44px;
+  height: 6px;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+  overflow: hidden;
+}
+.vu-fill {
+  height: 100%;
+  background: var(--ink);
+}
+.vu-peak {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #e08e36;
+}
+.vu-clip {
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--rule-strong);
+  background: transparent;
+}
+.vu-clip.clipped {
+  background: var(--signal-border);
+  border-color: var(--signal-border);
+}
+
+/* Active Double-Exposure / ND-Drag Status Pill */
+.mode-pill {
+  position: absolute;
+  top: max(62px, calc(env(safe-area-inset-top) + 52px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 13;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-scrim);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.mode-pill button {
+  padding: 4px 8px;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+.mode-pill button:hover {
+  border-color: var(--ink);
+}
+.nd-track {
+  width: 72px;
+  height: 3px;
+  background: var(--rule);
+  overflow: hidden;
+}
+.nd-fill {
+  height: 100%;
+  background: #e08e36;
+}
+
+/* Live Corner Scope (Histogram / Waveform / Parade) */
+.scope-box {
+  position: absolute;
+  left: max(24px, env(safe-area-inset-left));
+  bottom: max(96px, calc(env(safe-area-inset-bottom) + 86px));
+  z-index: 11;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-scrim);
+  pointer-events: none;
+  line-height: 0;
+}
+.scope-canvas {
+  display: block;
+  width: 168px;
+  height: 94px;
 }
 
 .top-icons {
@@ -787,6 +1021,10 @@ select {
   color: var(--ground);
   font-weight: 500;
 }
+.zoom-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 .seg-flat {
   display: flex;
@@ -802,9 +1040,25 @@ select {
   font-size: 10px;
   cursor: pointer;
 }
+.seg-flat button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
 .seg-flat button.active {
   background: var(--ink);
   color: var(--ground);
+}
+
+.recipe-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.hint-line {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 1.4;
 }
 
 .section-rule {
@@ -878,15 +1132,19 @@ select {
 /* ---- Transient Toast ---- */
 .toast {
   position: absolute;
-  top: max(60px, calc(env(safe-area-inset-top) + 48px));
+  top: max(76px, calc(env(safe-area-inset-top) + 64px));
   left: 50%;
   transform: translateX(-50%);
-  padding: 4px 12px;
-  background: var(--surface-scrim);
+  max-width: calc(100vw - 24px);
+  padding: 5px 12px;
+  background: rgba(8, 8, 9, 0.96);
   border: 1px solid var(--rule-strong);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   z-index: 25;
   pointer-events: none;
 }
@@ -1013,6 +1271,10 @@ select {
   .ctrl-row {
     min-height: 44px;
   }
+  .mode-pill button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 /* ---- Mobile Ergonomics: Half-Height Bottom Sheets & 44px Thumb Targets ---- */
@@ -1053,6 +1315,14 @@ select {
 
   .zoom-strip {
     bottom: max(96px, calc(env(safe-area-inset-bottom) + 96px));
+  }
+  .scope-box {
+    left: max(12px, env(safe-area-inset-left));
+    bottom: max(150px, calc(env(safe-area-inset-bottom) + 148px));
+  }
+  .scope-canvas {
+    width: 136px;
+    height: 76px;
   }
 
   /* Bottom sheets keep top ~50% of screen live so you see your face while tweaking! */
@@ -1107,6 +1377,10 @@ select {
   .top-icons {
     margin-left: auto;
   }
+  .toast,
+  .mode-pill {
+    top: max(124px, calc(env(safe-area-inset-top) + 116px));
+  }
 }
 
 /* ---- Landscape Phone (e.g., 844x390) ---- */
@@ -1135,6 +1409,14 @@ select {
     left: max(124px, calc(env(safe-area-inset-left) + 120px));
     bottom: max(18px, env(safe-area-inset-bottom));
     transform: none;
+  }
+  .scope-box {
+    left: max(12px, calc(env(safe-area-inset-left) + 8px));
+    bottom: max(84px, env(safe-area-inset-bottom));
+  }
+  .scope-canvas {
+    width: 136px;
+    height: 76px;
   }
   .drawer,
   .drawer.stocks {
@@ -1216,7 +1498,11 @@ select {
   .split-knob,
   .split-tag,
   .flat-select,
-  .flat-toggle::before {
+  .flat-toggle::before,
+  .rec-tel,
+  .mode-pill,
+  .scope-box,
+  .vu-track {
     border: 1px solid CanvasText;
     forced-color-adjust: auto;
   }

@@ -1,9 +1,16 @@
 export type Mode = 'photo' | 'video'
 export type Facing = 'user' | 'environment'
 export type CaptureFormat = 'image/jpeg' | 'image/png' | 'image/webp'
-export type AspectGuide = 'native' | '16:9' | '4:3' | '1:1'
-export type GridMode = 'off' | 'thirds' | 'crosshair'
+export type AspectGuide = 'native' | '16:9' | '1.85:1' | '2.39:1' | '1.37:1' | '4:3' | '4:5' | '1:1' | '6x6'
+export type GridMode = 'off' | 'thirds' | 'crosshair' | 'golden' | 'rangefinder'
 export type StampMode = 'off' | 'date' | 'datetime' | 'timecode' | 'camcorder' | 'vhs' | 'filmframe' | 'cine'
+export type AssistMode = 'off' | 'peaking' | 'zebras' | 'falsecolor'
+export type ScopeMode = 'off' | 'histogram' | 'waveform' | 'parade'
+export type CaptureMode = 'normal' | 'double' | 'nd-drag' | 'aeb'
+export type DoubleBlend = 'screen' | 'add' | 'multiply'
+export type FilmRateMode = 'preset' | '16' | '18' | '24' | 'timelapse'
+export type AudioProfile = 'raw' | 'voice'
+export type StampDateFormat = 'ymd' | 'dmy' | 'iso'
 
 export interface LutEntry {
   id: string
@@ -36,6 +43,7 @@ export interface GradeParams {
   grainSize: number // 0.5..3.0 (in px)
   halation: number // 0..1
   vignette: number // 0..1
+  gateWeave?: number // 0..1 subtle analog film gate weave
   vhsEffect: boolean
 }
 
@@ -91,6 +99,34 @@ export interface StreamStats {
   deviceId: string
 }
 
+export interface LensInfo {
+  deviceId: string
+  label: string
+  shortLabel: string
+  facing?: Facing
+  zoomHint?: string
+}
+
+export interface RecipePayload {
+  v: number
+  name: string
+  lutId: string | null
+  grade: Partial<GradeParams>
+  stampMode: StampMode
+  stampDateFormat?: StampDateFormat
+}
+
+export interface FilmMeta {
+  stock: string
+  lutId: string | null
+  ev: number
+  stamp: StampMode
+  width: number
+  height: number
+  capturedAt: string
+  camera?: string
+}
+
 export const DEFAULT_GRADE: GradeParams = {
   lutId: null,
   lutIntensity: 1.0,
@@ -105,6 +141,7 @@ export const DEFAULT_GRADE: GradeParams = {
   grainSize: 1.25,
   halation: 0,
   vignette: 0,
+  gateWeave: 0,
   vhsEffect: false,
 }
 

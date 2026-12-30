@@ -279,6 +279,41 @@ export function parseCubeLut(text: string, fallbackName = 'Custom LUT'): LutEntr
   return entry
 }
 
+/**
+ * Registers a previously saved custom LUT (from IndexedDB) preserving its original id.
+ */
+export function registerCustomLut(stored: {
+  id: string
+  name: string
+  category: string
+  size: number
+  rgb: Uint8Array
+}): LutEntry | null {
+  const expected = stored.size * stored.size * stored.size * 3
+  if (!stored.id || stored.size < 2 || stored.size > 65 || stored.rgb.length < expected) {
+    return null
+  }
+  const entry: LutEntry = {
+    id: stored.id,
+    name: stored.name || 'Custom LUT',
+    category: stored.category || 'Custom',
+    size: stored.size,
+    offset: 0,
+    length: expected,
+    customRgb: stored.rgb,
+  }
+  if (cachedCatalog) {
+    cachedCatalog.byId.set(entry.id, entry)
+    if (!cachedCatalog.entries.some((e) => e.id === entry.id)) {
+      cachedCatalog.entries = [entry, ...cachedCatalog.entries]
+    }
+    if (!cachedCatalog.categories.includes('Custom')) {
+      cachedCatalog.categories = ['Custom', ...cachedCatalog.categories]
+    }
+  }
+  return entry
+}
+
 export function getCuratedMatches(entries: LutEntry[]): LutEntry[] {
   const byId = new Map(entries.map((e) => [e.id, e]))
   const picked: LutEntry[] = []
