@@ -95,7 +95,9 @@ export class AudioEngine {
     try {
       const ctx = this.createAudioContext()
       if (ctx.state === 'suspended') {
-        await ctx.resume()
+        // Never block camera boot waiting for a user gesture on mobile Safari/Chrome;
+        // AudioContext resumes automatically on first tap via resume().
+        void ctx.resume().catch(() => {})
       }
 
       const source = ctx.createMediaStreamSource(stream)

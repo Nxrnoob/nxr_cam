@@ -918,25 +918,26 @@
       uvcCaps = camera.getCapabilities()
       zoomValue = uvcCaps.zoom?.value ?? 1
 
-      if (audioEnabled) {
-        try {
-          await ensureAudioStarted(audioProfile)
-        } catch {
-          audioEnabled = false
-          audioRunning = false
-        }
-      }
-
       bootState = 'ready'
       reviewOpen = false
       await tick()
 
       if (videoEl) {
+        // Explicitly set DOM properties too so iOS Safari / Android Chrome never hold autoplay
+        videoEl.muted = true
+        videoEl.defaultMuted = true
+        videoEl.playsInline = true
         videoEl.srcObject = stream
+        const tryPlay = () => {
+          if (!videoEl || !videoEl.srcObject) return
+          void videoEl.play().catch(() => {})
+        }
+        videoEl.onloadedmetadata = tryPlay
+        videoEl.oncanplay = tryPlay
         try {
           await videoEl.play()
         } catch {
-          // autoplay gate
+          // Will auto-retry on loadedmetadata/canplay or first pointerdown
         }
         streamStats = camera.getStreamStats()
         uvcCaps = camera.getCapabilities()
@@ -944,6 +945,14 @@
 
       if (canvasEl && videoEl) {
         mountPipeline()
+      }
+
+      // Start mic non-blocking AFTER camera feed is live so AudioContext / mic prompt never stalls boot
+      if (audioEnabled) {
+        void ensureAudioStarted(audioProfile).catch(() => {
+          audioEnabled = false
+          audioRunning = false
+        })
       }
 
       void requestWakeLock()
@@ -2164,7 +2173,16 @@
     if (mode === 'photo' && isRecording) void stopRecording()
   })
 
+  function handleFirstGesture() {
+    unlockAudio()
+    void audioEngine.resume()
+    if (videoEl && videoEl.srcObject && videoEl.paused) {
+      void videoEl.play().catch(() => {})
+    }
+  }
+
   onMount(async () => {
+    window.addEventListener('pointerdown', handleFirstGesture, { passive: true })
     loadSettings()
     void hydrateGallery()
 
@@ -2197,6 +2215,7 @@
   })
 
   onDestroy(() => {
+    window.removeEventListener('pointerdown', handleFirstGesture)
     stopThumbJob()
     stopWcFrameLoop()
     window.clearInterval(stampTimer)
@@ -3544,9 +3563,6 @@
   {:else}
     <section class="fallback" aria-label={bootState === 'loading' ? 'Starting camera' : 'Camera unavailable'}>
       {#if bootState === 'loading'}
-        <div class="anamorphic-boot" aria-hidden="true">
-          <div class="anamorphic-streak"></div>
-        </div>
         <span class="sr-only">Starting camera</span>
       {:else}
         <div class="fallback-box">
