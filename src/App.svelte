@@ -3,6 +3,14 @@
   import { AudioEngine } from './lib/audioEngine'
   import { CameraManager, type VideoLens } from './lib/cameraManager'
   import { injectJpegExif } from './lib/exifWriter'
+  import {
+    clearSaveFolder,
+    isFolderSaveSupported,
+    normalizeMediaMime,
+    pickSaveFolder,
+    saveBlobToDisk,
+    shareMediaFile,
+  } from './lib/fileSave'
   import FilterSelector from './lib/FilterSelector.svelte'
   import GalleryView from './lib/GalleryView.svelte'
   import RangeSlider from './lib/RangeSlider.svelte'
@@ -233,6 +241,8 @@
   let note = $state('')
   let noteTimeout: number | undefined
   let srAnnouncement = $state('')
+  let saveFolderName: string | null = $state(null)
+  const folderSaveAvailable = isFolderSaveSupported()
   let settingsSaveTimer: number | undefined
   let pendingSettingsJson: string | null = null
   let barrelLoud = $state(false)
@@ -1534,11 +1544,12 @@
         triggerCaptureFeedback('video-stop')
         announce('Recording stopped')
         if (!result) return
+        const cleanMime = normalizeMediaMime(result.mime, 'video/mp4')
         reviewItem = addGalleryItem(
           'video',
           result.blob,
-          filenameFor('video', result.mime),
-          result.mime,
+          filenameFor('video', cleanMime),
+          cleanMime,
           {
             lutName: activeLutEntry?.name ?? 'Raw',
             lutId: activeLutEntry?.id ?? null,
@@ -1550,7 +1561,12 @@
           }
         )
         reviewOpen = true
-        setNote(`Saved MR (${result.mime.includes('mp4') ? 'MP4' : 'WebM'})`, 2200)
+        setNote(
+          cleanMime === 'video/mp4'
+            ? 'Saved MP4 (H.264)'
+            : 'Saved WebM — WhatsApp unsupported',
+          2600
+        )
       },
     })
     if (ok) {
@@ -1667,7 +1683,9 @@
         pipeline?.setRecordingMode(false, isMobile)
         triggerCaptureFeedback('video-stop')
         announce('Recording stopped')
-        const mime = blob.type || (codecLabel === 'VP09' || codecLabel === 'VP8' ? 'video/webm' : 'video/mp4')
+        const rawMime =
+          blob.type || (codecLabel === 'VP09' || codecLabel === 'VP8' ? 'video/webm' : 'video/mp4')
+        const mime = normalizeMediaMime(rawMime, 'video/mp4')
         reviewItem = addGalleryItem('video', blob, filenameFor('video', mime), mime, {
           lutName: activeLutEntry?.name ?? 'Raw',
           lutId: activeLutEntry?.id ?? null,
@@ -1679,7 +1697,15 @@
         })
         reviewOpen = true
         const dropMsg = stats.droppedFrames > 0 ? ` · ${stats.droppedFrames} drop` : ''
-        setNote(`Saved WC ${codecLabel}${dropMsg}`, 2600)
+        const compatNote =
+          codecLabel.startsWith('AVC')
+            ? 'MP4 H.264'
+            : codecLabel.startsWith('HVC')
+              ? 'HEVC (may not share)'
+              : mime === 'video/webm'
+                ? 'WebM (share limited)'
+                : codecLabel
+        setNote(`Saved WC ${compatNote}${dropMsg}`, 2600)
       } catch {
         isRecording = false
         activeRecEngine = ''
@@ -1951,25 +1977,36 @@
     }
   }
 
-  function downloadCapture(item: GalleryItem | null) {
+  async function downloadCapture(item: GalleryItem | null) {
     if (!item) return
-    const link = document.createElement('a')
-    link.href = item.url
-    link.download = item.filename
-    document.body.append(link)
-    link.click()
-    link.remove()
+    const outcome = await saveBlobToDisk(item.blob, item.filename, item.url)
+    if (outcome === 'folder') {
+      setNote(`Saved to ${saveFolderName ?? 'folder'}`, 1800)
+    } else if (outcome === 'error') {
+      setNote('Save failed', 2000)
+    }
   }
 
   async function shareCapture(item: GalleryItem | null) {
-    if (!item || !navigator.share) return
-    const file = new File([item.blob], item.filename, { type: item.mime })
-    if (!(navigator.canShare?.({ files: [file] }) ?? false)) return
-    try {
-      await navigator.share({ files: [file], title: item.filename })
-    } catch {
-      // canceled
+    if (!item) return
+    const outcome = await shareMediaFile(item.blob, item.filename, item.mime)
+    if (outcome === 'unsupported') {
+      setNote('Sharing unavailable — use Download', 2200)
     }
+  }
+
+  async function chooseSaveFolder() {
+    const picked = await pickSaveFolder()
+    if (picked) {
+      saveFolderName = picked
+      setNote(`Saving direct to ${picked}`, 2200)
+    }
+  }
+
+  function resetSaveFolder() {
+    clearSaveFolder()
+    saveFolderName = null
+    setNote('Folder save cleared', 1600)
   }
 
   async function toggleFullscreen() {
@@ -3336,6 +3373,20 @@
               aria-label="Haptics"
             ></button>
           </div>
+
+          {#if folderSaveAvailable}
+            <div class="ctrl-row">
+              <span>{saveFolderName ? `Folder: ${saveFolderName}` : 'Save folder'}</span>
+              <div style="display:flex;gap:6px;">
+                <button class="flat-btn" type="button" onclick={chooseSaveFolder}>
+                  {saveFolderName ? 'Change' : 'Pick'}
+                </button>
+                {#if saveFolderName}
+                  <button class="flat-btn" type="button" onclick={resetSaveFolder}>Clear</button>
+                {/if}
+              </div>
+            </div>
+          {/if}
 
           <div class="section-rule">GPU processing</div>
           <RangeSlider

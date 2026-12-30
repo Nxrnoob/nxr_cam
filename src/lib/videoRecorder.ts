@@ -9,29 +9,34 @@ function buildCodecCandidates(hasAudio: boolean, width = 1280, height = 720): st
   const is4k = pixels >= 3840 * 2160 || width >= 3000
   const is1080 = !is4k && (pixels >= 1920 * 1080 || width >= 1600)
 
-  // Resolution-appropriate hardware profiles (never lead with L3.0 avc1.42E01E which caps at 480p30!)
+  // Always prioritize universal H.264 (avc1) MP4 + AAC-LC for WhatsApp/Instagram/Telegram
+  // compatibility (never lead with L3.0 avc1.42E01E or HEVC hvc1 which WhatsApp rejects!).
   const hwProfiles = is4k
     ? [
-        'hvc1.1.6.L150.B0',
+        'avc1.4D0033', // H.264 Main L5.1 (4K, universal)
         'avc1.640033', // H.264 High L5.1 (4K)
+        'avc1.4D0032', // H.264 Main L5.0
         'avc1.640032', // H.264 High L5.0
+        'avc1.4D002A', // H.264 Main L4.2
         'avc1.64002A', // H.264 High L4.2
-        'avc1.640028', // H.264 High L4.0
         'avc1.4D0028', // H.264 Main L4.0
-        'avc1.42E01F', // H.264 Baseline L3.1
+        'avc1.640028', // H.264 High L4.0
+        'avc1.42E01F', // H.264 Constrained Baseline L3.1
+        'hvc1.1.6.L150.B0', // HEVC fallback only
       ]
     : is1080
       ? [
-          'hvc1.1.6.L120.B0',
-          'avc1.64002A', // H.264 High L4.2 (1080p60)
-          'avc1.640028', // H.264 High L4.0 (1080p30)
-          'avc1.4D0028', // H.264 Main L4.0
-          'avc1.42E01F', // H.264 Baseline L3.1
+          'avc1.4D002A', // H.264 Main L4.2 (1080p60, universal)
+          'avc1.4D0028', // H.264 Main L4.0 (1080p30, universal)
+          'avc1.64002A', // H.264 High L4.2
+          'avc1.640028', // H.264 High L4.0
+          'avc1.42E01F', // H.264 Constrained Baseline L3.1
+          'hvc1.1.6.L120.B0', // HEVC fallback only
         ]
       : [
-          'avc1.64001F', // H.264 High L3.1 (720p30)
-          'avc1.4D001F', // H.264 Main L3.1
-          'avc1.42E01F', // H.264 Baseline L3.1
+          'avc1.4D001F', // H.264 Main L3.1 (720p30, universal)
+          'avc1.42E01F', // H.264 Constrained Baseline L3.1
+          'avc1.64001F', // H.264 High L3.1
         ]
 
   if (hasAudio) {
@@ -152,7 +157,9 @@ export class VideoRecorderController {
     const cb = this.onStopCallback
     this.onStopCallback = null
 
-    const recordedMime = this.recorder?.mimeType || this.mimeType || 'video/webm'
+    const rawMime = this.recorder?.mimeType || this.mimeType || 'video/webm'
+    // Normalize MIME without `;codecs=...` so WhatsApp & share sheets recognize MP4 cleanly
+    const cleanMime = rawMime.toLowerCase().includes('mp4') ? 'video/mp4' : 'video/webm'
     const collected = this.chunks
     this.chunks = []
     this.active = false
@@ -164,8 +171,8 @@ export class VideoRecorderController {
       return
     }
 
-    const blob = new Blob(collected, { type: recordedMime })
-    cb?.({ blob, mime: recordedMime })
+    const blob = new Blob(collected, { type: cleanMime })
+    cb?.({ blob, mime: cleanMime })
   }
 
   start(options: {

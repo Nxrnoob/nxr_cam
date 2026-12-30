@@ -88,31 +88,38 @@ function getCandidateVideoCodecs(width: number, height: number): string[] {
   const is4k = pixels >= 3840 * 2160 || width >= 3000
   const is1080 = !is4k && (pixels >= 1920 * 1080 || width >= 1600)
 
+  // Always prioritize universal H.264 (avc1) MP4 first so WhatsApp, Instagram,
+  // Telegram, iOS Photos, and Android Gallery all accept the video natively.
+  // HEVC (hvc1) is frequently rejected by WhatsApp; keep it only as last-resort MP4 fallback.
   if (is4k) {
     return [
-      'hvc1.1.6.L150.B0', // HEVC Main L5.0 (4K30 hardware)
-      'hvc1.1.6.L153.B0', // HEVC Main L5.1 (4K60 hardware)
+      'avc1.4D0033', // H.264 Main L5.1 (4K, universal)
       'avc1.640033', // H.264 High L5.1 (4K)
+      'avc1.4D0032', // H.264 Main L5.0
       'avc1.640032', // H.264 High L5.0
-      'avc1.64002A', // H.264 High L4.2
       'avc1.4D002A', // H.264 Main L4.2
-      'vp09.00.51.08', // VP9 Profile 0 L5.1
+      'avc1.64002A', // H.264 High L4.2
+      'hvc1.1.6.L150.B0', // HEVC Main L5.0 (fallback only)
+      'hvc1.1.6.L153.B0', // HEVC Main L5.1 (fallback only)
+      'vp09.00.51.08', // VP9 Profile 0 L5.1 (last resort; WebM)
     ]
   }
   if (is1080) {
     return [
-      'hvc1.1.6.L120.B0', // HEVC Main L4.0 (1080p)
-      'avc1.64002A', // H.264 High L4.2 (1080p60)
-      'avc1.640028', // H.264 High L4.0 (1080p30)
-      'avc1.4D0028', // H.264 Main L4.0
-      'vp09.00.40.08', // VP9 Profile 0 L4.0
+      'avc1.4D002A', // H.264 Main L4.2 (1080p60, universal)
+      'avc1.4D0028', // H.264 Main L4.0 (1080p30, universal)
+      'avc1.64002A', // H.264 High L4.2
+      'avc1.640028', // H.264 High L4.0
+      'avc1.42E01F', // H.264 Constrained Baseline L3.1
+      'hvc1.1.6.L120.B0', // HEVC Main L4.0 (fallback only)
+      'vp09.00.40.08', // VP9 Profile 0 L4.0 (last resort; WebM)
     ]
   }
   return [
-    'avc1.64001F', // H.264 High L3.1 (720p30)
-    'avc1.4D001F', // H.264 Main L3.1
-    'avc1.42E01F', // H.264 Baseline L3.1
-    'vp09.00.31.08', // VP9 Profile 0 L3.1
+    'avc1.4D001F', // H.264 Main L3.1 (720p30, universal)
+    'avc1.42E01F', // H.264 Constrained Baseline L3.1 (maximum compatibility)
+    'avc1.64001F', // H.264 High L3.1
+    'vp09.00.31.08', // VP9 Profile 0 L3.1 (last resort; WebM)
   ]
 }
 
@@ -227,7 +234,8 @@ async function probeSupportedCandidates(
 
 /**
  * Probes WebCodecs hardware-accelerated video/audio recording support using
- * resolution-appropriate codec profiles (HEVC `hvc1` -> H.264 High/Main -> VP9).
+ * universal share-ready profiles first (H.264 `avc1` Main/High/Baseline MP4 + AAC),
+ * falling back to HEVC `hvc1` or VP9 WebM only if H.264 is unavailable.
  */
 export async function isWebCodecsRecordingSupported(
   width = 1920,
@@ -499,7 +507,12 @@ export class WebCodecsRecorder {
         this.stopping = false
         this.onStats?.(this.getTelemetry())
 
-        const blob = new Blob([msg.buffer], { type: msg.mimeType || 'video/mp4' })
+        // Strip `;codecs=...` parameters so Android/iOS share sheets & WhatsApp
+        // receive a clean `video/mp4` or `video/webm` MIME type.
+        const cleanMime = (msg.mimeType || '').toLowerCase().includes('webm')
+          ? 'video/webm'
+          : 'video/mp4'
+        const blob = new Blob([msg.buffer], { type: cleanMime })
         if (this.pendingStop) {
           clearTimeout(this.pendingStop.timer)
           const { resolve } = this.pendingStop

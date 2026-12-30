@@ -11,6 +11,7 @@
   } from './gallery.svelte'
   import { renderContactSheet, type ContactSheetItem } from './contactSheet'
   import { createSidecarJson } from './exifWriter'
+  import { getSaveFolderName, saveBlobToDisk, shareMediaFile } from './fileSave'
   import RangeSlider from './RangeSlider.svelte'
   import {
     DEFAULT_GRADE,
@@ -220,13 +221,13 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  function downloadItem(item: GalleryItem) {
-    const link = document.createElement('a')
-    link.href = item.url
-    link.download = item.filename
-    document.body.append(link)
-    link.click()
-    link.remove()
+  async function downloadItem(item: GalleryItem) {
+    const outcome = await saveBlobToDisk(item.blob, item.filename, item.url)
+    if (outcome === 'folder') {
+      showStatus(`Saved to ${getSaveFolderName() ?? 'folder'}`)
+    } else if (outcome === 'error') {
+      showStatus('Save failed', true)
+    }
   }
 
   function downloadSidecar(item: GalleryItem) {
@@ -278,13 +279,9 @@
   }
 
   async function shareItem(item: GalleryItem) {
-    if (!navigator.share) return
-    const file = new File([item.blob], item.filename, { type: item.mime })
-    if (!(navigator.canShare?.({ files: [file] }) ?? false)) return
-    try {
-      await navigator.share({ files: [file], title: item.filename })
-    } catch {
-      // canceled
+    const outcome = await shareMediaFile(item.blob, item.filename, item.mime)
+    if (outcome === 'unsupported') {
+      showStatus('Sharing unavailable — use Download', true)
     }
   }
 
