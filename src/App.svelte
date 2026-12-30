@@ -241,6 +241,7 @@
   let note = $state('')
   let noteTimeout: number | undefined
   let srAnnouncement = $state('')
+  let hasBootedCamera = false
   let saveFolderName: string | null = $state(null)
   const folderSaveAvailable = isFolderSaveSupported()
   let settingsSaveTimer: number | undefined
@@ -875,6 +876,8 @@
       pipeline.setAssistMode(assistMode)
       pipeline.setDoubleBlend(doubleBlend, doubleMix)
       pipeline.setDigitalZoom(uvcCaps.zoom ? 1 : zoomValue)
+      pipeline.triggerOpenAnimation(hasBootedCamera ? 680 : 960)
+      hasBootedCamera = true
       pipeline.startRenderLoop(videoEl)
       syncStamp()
     }
@@ -3539,18 +3542,21 @@
       </div>
     </aside>
   {:else}
-    <section class="fallback">
-      <div class="fallback-box">
-        <p class="fallback-title">
-          {bootState === 'loading' ? 'Starting camera' : 'Camera unavailable'}
-        </p>
-        <p class="fallback-msg">{message}</p>
-        {#if bootState === 'blocked'}
-          <p class="fallback-tip">
-            Open browser site settings, allow Camera access, then tap Retry.
-          </p>
-        {/if}
-        {#if bootState !== 'loading'}
+    <section class="fallback" aria-label={bootState === 'loading' ? 'Starting camera' : 'Camera unavailable'}>
+      {#if bootState === 'loading'}
+        <div class="anamorphic-boot" aria-hidden="true">
+          <div class="anamorphic-streak"></div>
+        </div>
+        <span class="sr-only">Starting camera</span>
+      {:else}
+        <div class="fallback-box">
+          <p class="fallback-title">Camera unavailable</p>
+          <p class="fallback-msg">{message}</p>
+          {#if bootState === 'blocked'}
+            <p class="fallback-tip">
+              Open browser site settings, allow Camera access, then tap Retry.
+            </p>
+          {/if}
           <button
             class="flat-btn solid"
             style="padding:0 20px;"
@@ -3559,8 +3565,8 @@
           >
             Retry
           </button>
-        {/if}
-      </div>
+        </div>
+      {/if}
     </section>
   {/if}
 

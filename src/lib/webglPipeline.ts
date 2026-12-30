@@ -349,6 +349,7 @@ uniform mediump float u_vignette;      // 0..1
 uniform mediump float u_gateWeave;     // 0..1 subtle film gate transport jitter
 uniform int u_vhsEffect;
 uniform int u_assistMode;              // 0=off, 1=peaking, 2=zebras, 3=falsecolor
+uniform highp float u_openP;           // 0..1 preview-only anamorphic desqueeze opening (1 = open)
 
 const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 
@@ -676,6 +677,46 @@ void main() {
     srgb = mapFalseColor(dot(srgb, LUMA709));
   }
 
+  // Preview-only anamorphic horizontal streak + vertical desqueeze opening (0 cost when u_openP >= 0.999)
+  if (u_openP < 0.999) {
+    float p = clamp(u_openP, 0.0, 1.0);
+    float squeeze = mix(1.62, 1.0, p);
+    float gateHalf = mix(0.018, 0.56, pow(p, 0.72));
+    float distY = abs(screenUv.y - 0.5);
+    float gate = smoothstep(gateHalf + 0.016, max(0.0, gateHalf - 0.004), distY);
+
+    highp vec2 anUv = vec2(uv.x, (uv.y - 0.5) / squeeze + 0.5);
+    vec3 anBase = texture(u_image, clamp(anUv, 0.001, 0.999)).rgb;
+
+    // Highlight-driven silvery-blue anamorphic streak sampled from ACTUAL live scene lights
+    float streakPower = pow(1.0 - p, 1.32);
+    vec3 streak = vec3(0.0);
+    if (streakPower > 0.008) {
+      highp float texW = 1.0 / max(u_resolution.x, 1.0);
+      for (int i = -8; i <= 8; i++) {
+        float fi = float(i);
+        highp float offs = fi * (4.0 + streakPower * 12.0) * texW;
+        vec3 sp = texture(u_image, clamp(vec2(anUv.x + offs, anUv.y), 0.001, 0.999)).rgb;
+        float lum = dot(sp, LUMA709);
+        float hi = smoothstep(0.40, 0.92, lum);
+        float wt = exp(-abs(fi) * 0.24);
+        streak += mix(vec3(0.44, 0.69, 1.0), sp, 0.24) * hi * wt;
+      }
+      streak *= 0.26 * streakPower;
+    }
+
+    float edgeGlow = exp(-pow(abs(distY - gateHalf) * 44.0, 2.0)) * streakPower * 0.58;
+    vec3 edgeTint = vec3(0.68, 0.80, 0.98) * edgeGlow;
+
+    float anLuma = dot(anBase, LUMA709);
+    vec3 anCol = mix(vec3(anLuma), anBase, smoothstep(0.14, 0.80, p));
+    anCol = anCol * mix(0.68, 1.0, p) + streak * (0.45 + gate * 0.55);
+    anCol = mix(vec3(0.028, 0.028, 0.032) + streak * 0.85, anCol, gate) + edgeTint;
+
+    // Blend seamlessly into final graded/LUT/stamped live frame near the end of the settle
+    srgb = clamp(mix(anCol, srgb, smoothstep(0.62, 1.0, p)), 0.0, 1.0);
+  }
+
   fragColor = vec4(srgb, 1.0);
 }
 `
@@ -775,6 +816,7 @@ interface GradeBundle extends ShaderBase {
   uGateWeave: WebGLUniformLocation | null
   uVhsEffect: WebGLUniformLocation | null
   uAssistMode: WebGLUniformLocation | null
+  uOpenP: WebGLUniformLocation | null
 }
 
 interface FboTarget {
@@ -813,6 +855,7 @@ interface CachedGradeUniforms {
   gateWeave: number
   vhsEffect: number
   assistMode: number
+  openP: number
 }
 
 type VideoFrameCallbackHandle = number
@@ -899,6 +942,12 @@ export class WebGLPipeline {
   private running = false
   private lastUploadedTime = -1
   private pendingLutEntry: LutEntry | null = null
+
+  // Preview-only anamorphic opening state (always 1.0 on capture/record & reduced motion)
+  private openActive = false
+  private openStartMs = -1
+  private openDurationMs = 960
+  private openProgress = 1
 
   private onContextLostBound: (e: Event) => void
   private onContextRestoredBound: () => void
@@ -1137,6 +1186,7 @@ export class WebGLPipeline {
           uGateWeave: gl.getUniformLocation(gBase.program, 'u_gateWeave'),
           uVhsEffect: gl.getUniformLocation(gBase.program, 'u_vhsEffect'),
           uAssistMode: gl.getUniformLocation(gBase.program, 'u_assistMode'),
+          uOpenP: gl.getUniformLocation(gBase.program, 'u_openP'),
         }
       : null
     if (this.gradeProg) {
@@ -1958,6 +2008,7 @@ export class WebGLPipeline {
     const gateWeave = Math.max(0, Math.min(1, g.gateWeave ?? 0))
     const assistInt =
       allowAssist && !this.isRecording ? this.assistModeToInt(this.assistMode) : 0
+    const openP = allowAssist && !this.isRecording ? this.sampleOpenProgress() : 1
 
     const gc = this.gradeCache
     const gp = this.gradeProg
@@ -1993,6 +2044,7 @@ export class WebGLPipeline {
     if (!gc || gc.gateWeave !== gateWeave) gl.uniform1f(gp.uGateWeave, gateWeave)
     if (!gc || gc.vhsEffect !== vhsInt) gl.uniform1i(gp.uVhsEffect, vhsInt)
     if (!gc || gc.assistMode !== assistInt) gl.uniform1i(gp.uAssistMode, assistInt)
+    if (!gc || gc.openP !== openP) gl.uniform1f(gp.uOpenP, openP)
 
     this.gradeCache = {
       useLut,
@@ -2022,6 +2074,7 @@ export class WebGLPipeline {
       gateWeave,
       vhsEffect: vhsInt,
       assistMode: assistInt,
+      openP,
     }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
@@ -2118,6 +2171,45 @@ export class WebGLPipeline {
     this.lastFrameAt = now
   }
 
+  /**
+   * Triggers the preview-only Cooke/Atlas-style anamorphic desqueeze opening.
+   * Respects `prefers-reduced-motion: reduce` and is always bypassed on capture/record.
+   */
+  triggerOpenAnimation(durationMs = 960) {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      this.openActive = false
+      this.openProgress = 1
+      return
+    }
+    this.openDurationMs = Math.max(240, durationMs)
+    this.openStartMs = performance.now()
+    this.openActive = true
+    this.openProgress = 0
+  }
+
+  isOpenAnimating(): boolean {
+    return this.openActive
+  }
+
+  private sampleOpenProgress(): number {
+    if (!this.openActive) return 1
+    const raw = (performance.now() - this.openStartMs) / this.openDurationMs
+    if (raw >= 1) {
+      this.openActive = false
+      this.openProgress = 1
+      return 1
+    }
+    const t = Math.max(0, raw)
+    // Cinetic exponential soft arrival: fast open, velvety settle tail
+    const k = 4.2
+    this.openProgress = (1 - Math.exp(-k * t)) / (1 - Math.exp(-k))
+    return this.openProgress
+  }
+
   startRenderLoop(video: HTMLVideoElement) {
     this.stopRenderLoop()
     if (!this.isSupported()) return
@@ -2126,14 +2218,25 @@ export class WebGLPipeline {
 
     const scheduleNext = () => {
       if (!this.running || !this.activeVideo) return
-      if (typeof this.activeVideo.requestVideoFrameCallback === 'function') {
+      // Run at display rAF rate while the anamorphic opening plays (silky 60fps even on 30fps cams),
+      // then drop back cleanly to requestVideoFrameCallback for battery efficiency.
+      if (this.openActive) {
+        this.rafId = requestAnimationFrame(() => {
+          this.rafId = null
+          if (!this.running || !this.activeVideo) return
+          this.renderFrame(this.activeVideo)
+          scheduleNext()
+        })
+      } else if (typeof this.activeVideo.requestVideoFrameCallback === 'function') {
         this.rvfcId = this.activeVideo.requestVideoFrameCallback(() => {
+          this.rvfcId = null
           if (!this.running || !this.activeVideo) return
           this.renderFrame(this.activeVideo)
           scheduleNext()
         })
       } else {
         this.rafId = requestAnimationFrame(() => {
+          this.rafId = null
           if (!this.running || !this.activeVideo) return
           this.renderFrame(this.activeVideo)
           scheduleNext()
