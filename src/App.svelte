@@ -876,7 +876,7 @@
       pipeline.setAssistMode(assistMode)
       pipeline.setDoubleBlend(doubleBlend, doubleMix)
       pipeline.setDigitalZoom(uvcCaps.zoom ? 1 : zoomValue)
-      pipeline.triggerOpenAnimation(hasBootedCamera ? 680 : 960)
+      pipeline.triggerOpenAnimation(hasBootedCamera ? 620 : 860)
       hasBootedCamera = true
       pipeline.startRenderLoop(videoEl)
       syncStamp()

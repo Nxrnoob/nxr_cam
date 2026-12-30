@@ -349,7 +349,7 @@ uniform mediump float u_vignette;      // 0..1
 uniform mediump float u_gateWeave;     // 0..1 subtle film gate transport jitter
 uniform int u_vhsEffect;
 uniform int u_assistMode;              // 0=off, 1=peaking, 2=zebras, 3=falsecolor
-uniform highp float u_openP;           // 0..1 preview-only anamorphic desqueeze opening (1 = open)
+uniform highp float u_openP;           // 0..1 preview-only curved glass unwarp opening (1 = flat)
 
 const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 
@@ -677,44 +677,53 @@ void main() {
     srgb = mapFalseColor(dot(srgb, LUMA709));
   }
 
-  // Preview-only anamorphic horizontal streak + vertical desqueeze opening (0 cost when u_openP >= 0.999)
+  // Preview-only curved glass barrel unwarp + radial dispersion opening (0 cost when u_openP >= 0.999)
   if (u_openP < 0.999) {
-    float p = clamp(u_openP, 0.0, 1.0);
-    float squeeze = mix(1.62, 1.0, p);
-    float gateHalf = mix(0.018, 0.56, pow(p, 0.72));
-    float distY = abs(screenUv.y - 0.5);
-    float gate = smoothstep(gateHalf + 0.016, max(0.0, gateHalf - 0.004), distY);
+    highp float w = 1.0 - clamp(u_openP, 0.0, 1.0);
+    highp float aspect = max(u_resolution.x, 1.0) / max(u_resolution.y, 1.0);
+    highp float zoom = mix(1.0, 0.72, w);
 
-    highp vec2 anUv = vec2(uv.x, (uv.y - 0.5) / squeeze + 0.5);
-    vec3 anBase = texture(u_image, clamp(anUv, 0.001, 0.999)).rgb;
+    // Brown-Conrady radial barrel curvature across R / G / B planes (real lens dispersion)
+    highp vec2 p0 = (screenUv - 0.5) * 2.0;
+    p0.x *= aspect;
+    highp float r2 = dot(p0, p0);
 
-    // Highlight-driven silvery-blue anamorphic streak sampled from ACTUAL live scene lights
-    float streakPower = pow(1.0 - p, 1.32);
-    vec3 streak = vec3(0.0);
-    if (streakPower > 0.008) {
-      highp float texW = 1.0 / max(u_resolution.x, 1.0);
-      for (int i = -8; i <= 8; i++) {
-        float fi = float(i);
-        highp float offs = fi * (4.0 + streakPower * 12.0) * texW;
-        vec3 sp = texture(u_image, clamp(vec2(anUv.x + offs, anUv.y), 0.001, 0.999)).rgb;
-        float lum = dot(sp, LUMA709);
-        float hi = smoothstep(0.40, 0.92, lum);
-        float wt = exp(-abs(fi) * 0.24);
-        streak += mix(vec3(0.44, 0.69, 1.0), sp, 0.24) * hi * wt;
-      }
-      streak *= 0.26 * streakPower;
+    highp float fR = (1.0 + (0.44 * w) * r2 + (0.14 * w) * r2 * r2) * zoom;
+    highp float fG = (1.0 + (0.36 * w) * r2 + (0.10 * w) * r2 * r2) * zoom;
+    highp float fB = (1.0 + (0.27 * w) * r2 + (0.06 * w) * r2 * r2) * zoom;
+
+    highp vec2 uvR = vec2((p0.x * fR) / aspect, p0.y * fR) * 0.5 + 0.5;
+    highp vec2 uvG = vec2((p0.x * fG) / aspect, p0.y * fG) * 0.5 + 0.5;
+    highp vec2 uvB = vec2((p0.x * fB) / aspect, p0.y * fB) * 0.5 + 0.5;
+
+    if (u_mirror == 1) {
+      uvR.x = 1.0 - uvR.x;
+      uvG.x = 1.0 - uvG.x;
+      uvB.x = 1.0 - uvB.x;
     }
 
-    float edgeGlow = exp(-pow(abs(distY - gateHalf) * 44.0, 2.0)) * streakPower * 0.58;
-    vec3 edgeTint = vec3(0.68, 0.80, 0.98) * edgeGlow;
+    float edgeMask =
+      smoothstep(-0.02, 0.04, uvG.x) *
+      smoothstep(1.02, 0.96, uvG.x) *
+      smoothstep(-0.02, 0.04, uvG.y) *
+      smoothstep(1.02, 0.96, uvG.y);
 
-    float anLuma = dot(anBase, LUMA709);
-    vec3 anCol = mix(vec3(anLuma), anBase, smoothstep(0.14, 0.80, p));
-    anCol = anCol * mix(0.68, 1.0, p) + streak * (0.45 + gate * 0.55);
-    anCol = mix(vec3(0.028, 0.028, 0.032) + streak * 0.85, anCol, gate) + edgeTint;
+    vec3 glassCol;
+    glassCol.r = texture(u_image, clamp(uvR, 0.001, 0.999)).r;
+    glassCol.g = texture(u_image, clamp(uvG, 0.001, 0.999)).g;
+    glassCol.b = texture(u_image, clamp(uvB, 0.001, 0.999)).b;
 
-    // Blend seamlessly into final graded/LUT/stamped live frame near the end of the settle
-    srgb = clamp(mix(anCol, srgb, smoothstep(0.62, 1.0, p)), 0.0, 1.0);
+    // Subtle curved front-element specular reflection sweep
+    highp vec2 ps = (screenUv - 0.5) * 2.0;
+    float spec = exp(-pow((ps.x * 0.7 + ps.y * 0.35) + (1.0 - w) * 1.4 - 0.35, 2.0) * 18.0);
+    glassCol += vec3(0.84, 0.90, 0.98) * spec * w * 0.18;
+
+    float gVig = mix(1.0, 1.0 - dot(ps, ps) * 0.38, w);
+    glassCol *= gVig * mix(1.0, 0.80, w);
+    glassCol = mix(vec3(0.02, 0.02, 0.024), glassCol, mix(1.0, edgeMask, clamp(w * 1.3, 0.0, 1.0)));
+
+    // Blend seamlessly into final graded/LUT/stamped frame as glass settles flat
+    srgb = clamp(mix(glassCol, srgb, smoothstep(0.58, 1.0, clamp(u_openP, 0.0, 1.0))), 0.0, 1.0);
   }
 
   fragColor = vec4(srgb, 1.0);
@@ -2172,10 +2181,10 @@ export class WebGLPipeline {
   }
 
   /**
-   * Triggers the preview-only Cooke/Atlas-style anamorphic desqueeze opening.
+   * Triggers the preview-only curved glass barrel unwarp opening.
    * Respects `prefers-reduced-motion: reduce` and is always bypassed on capture/record.
    */
-  triggerOpenAnimation(durationMs = 960) {
+  triggerOpenAnimation(durationMs = 860) {
     if (
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
@@ -2204,8 +2213,8 @@ export class WebGLPipeline {
       return 1
     }
     const t = Math.max(0, raw)
-    // Cinetic exponential soft arrival: fast open, velvety settle tail
-    const k = 4.2
+    // Cinetic exponential out: fast initial flatten, long gentle optical settle
+    const k = 5.4
     this.openProgress = (1 - Math.exp(-k * t)) / (1 - Math.exp(-k))
     return this.openProgress
   }
